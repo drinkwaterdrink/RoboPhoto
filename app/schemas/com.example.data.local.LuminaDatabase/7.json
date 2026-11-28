@@ -1,0 +1,786 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 7,
+    "identityHash": "2d477249f343d83f1802753d4639a174",
+    "entities": [
+      {
+        "tableName": "photos",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `uriString` TEXT NOT NULL, `title` TEXT NOT NULL, `folderName` TEXT NOT NULL, `dateTakenEpochMs` INTEGER NOT NULL, `fileSizeBytes` INTEGER NOT NULL, `width` INTEGER NOT NULL, `height` INTEGER NOT NULL, `dHash` TEXT NOT NULL, `pHash` TEXT NOT NULL, `sharpnessScore` INTEGER NOT NULL, `laplacianVariance` REAL NOT NULL, `exposureScore` INTEGER NOT NULL, `framingScore` INTEGER NOT NULL, `overallQualityScore` INTEGER NOT NULL, `duplicateClusterId` TEXT, `isBestShotInCluster` INTEGER NOT NULL, `bestShotReason` TEXT NOT NULL, `clusterTitleOverride` TEXT NOT NULL, `excludedClusterKeys` TEXT NOT NULL, `category` TEXT NOT NULL, `screenshotSubType` TEXT NOT NULL, `ocrText` TEXT NOT NULL, `aiDescription` TEXT NOT NULL, `semanticTags` TEXT NOT NULL, `junkConfidence` REAL NOT NULL, `junkReason` TEXT NOT NULL, `sentimentalProtected` INTEGER NOT NULL, `triageStatus` TEXT NOT NULL, `vaultedAtEpochMs` INTEGER, `analyzedByProvider` TEXT NOT NULL, `mediaType` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `mimeType` TEXT NOT NULL, `capturedAtEpochMs` INTEGER, `importedAtEpochMs` INTEGER NOT NULL, `dateModifiedEpochMs` INTEGER NOT NULL, `sourceGenerationModified` INTEGER NOT NULL, `isUriPermissionPersisted` INTEGER NOT NULL, `videoSignatureHashes` TEXT NOT NULL, `aspectRatioBucket` INTEGER NOT NULL, `temporalBucket` INTEGER NOT NULL, `lshBand0` INTEGER NOT NULL, `lshBand1` INTEGER NOT NULL, `lshBand2` INTEGER NOT NULL, `lshBand3` INTEGER NOT NULL, `userSelectedBestShot` INTEGER NOT NULL, `motionStabilityScore` INTEGER NOT NULL, `analysisStageVersion` INTEGER NOT NULL, `clusterType` TEXT NOT NULL, `clusterConfidence` REAL NOT NULL, `clusterReason` TEXT NOT NULL, `clusterGenerationVersion` INTEGER NOT NULL, `ocrAnalyzedAt` INTEGER NOT NULL, `ocrEngineVersion` TEXT NOT NULL, `ocrStatus` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "uriString",
+            "columnName": "uriString",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folderName",
+            "columnName": "folderName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dateTakenEpochMs",
+            "columnName": "dateTakenEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fileSizeBytes",
+            "columnName": "fileSizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "width",
+            "columnName": "width",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "height",
+            "columnName": "height",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dHash",
+            "columnName": "dHash",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pHash",
+            "columnName": "pHash",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sharpnessScore",
+            "columnName": "sharpnessScore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "laplacianVariance",
+            "columnName": "laplacianVariance",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "exposureScore",
+            "columnName": "exposureScore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "framingScore",
+            "columnName": "framingScore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "overallQualityScore",
+            "columnName": "overallQualityScore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "duplicateClusterId",
+            "columnName": "duplicateClusterId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "isBestShotInCluster",
+            "columnName": "isBestShotInCluster",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bestShotReason",
+            "columnName": "bestShotReason",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterTitleOverride",
+            "columnName": "clusterTitleOverride",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "excludedClusterKeys",
+            "columnName": "excludedClusterKeys",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "category",
+            "columnName": "category",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "screenshotSubType",
+            "columnName": "screenshotSubType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ocrText",
+            "columnName": "ocrText",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "aiDescription",
+            "columnName": "aiDescription",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "semanticTags",
+            "columnName": "semanticTags",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "junkConfidence",
+            "columnName": "junkConfidence",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "junkReason",
+            "columnName": "junkReason",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sentimentalProtected",
+            "columnName": "sentimentalProtected",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "triageStatus",
+            "columnName": "triageStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "vaultedAtEpochMs",
+            "columnName": "vaultedAtEpochMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "analyzedByProvider",
+            "columnName": "analyzedByProvider",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaType",
+            "columnName": "mediaType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "durationMs",
+            "columnName": "durationMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mimeType",
+            "columnName": "mimeType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "capturedAtEpochMs",
+            "columnName": "capturedAtEpochMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "importedAtEpochMs",
+            "columnName": "importedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dateModifiedEpochMs",
+            "columnName": "dateModifiedEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGenerationModified",
+            "columnName": "sourceGenerationModified",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isUriPermissionPersisted",
+            "columnName": "isUriPermissionPersisted",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "videoSignatureHashes",
+            "columnName": "videoSignatureHashes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "aspectRatioBucket",
+            "columnName": "aspectRatioBucket",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "temporalBucket",
+            "columnName": "temporalBucket",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lshBand0",
+            "columnName": "lshBand0",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lshBand1",
+            "columnName": "lshBand1",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lshBand2",
+            "columnName": "lshBand2",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lshBand3",
+            "columnName": "lshBand3",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "userSelectedBestShot",
+            "columnName": "userSelectedBestShot",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "motionStabilityScore",
+            "columnName": "motionStabilityScore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "analysisStageVersion",
+            "columnName": "analysisStageVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterType",
+            "columnName": "clusterType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterConfidence",
+            "columnName": "clusterConfidence",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterReason",
+            "columnName": "clusterReason",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterGenerationVersion",
+            "columnName": "clusterGenerationVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ocrAnalyzedAt",
+            "columnName": "ocrAnalyzedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ocrEngineVersion",
+            "columnName": "ocrEngineVersion",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ocrStatus",
+            "columnName": "ocrStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_photos_uriString",
+            "unique": true,
+            "columnNames": [
+              "uriString"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_photos_uriString` ON `${TABLE_NAME}` (`uriString`)"
+          },
+          {
+            "name": "index_photos_duplicateClusterId",
+            "unique": false,
+            "columnNames": [
+              "duplicateClusterId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_photos_duplicateClusterId` ON `${TABLE_NAME}` (`duplicateClusterId`)"
+          },
+          {
+            "name": "index_photos_triageStatus",
+            "unique": false,
+            "columnNames": [
+              "triageStatus"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_photos_triageStatus` ON `${TABLE_NAME}` (`triageStatus`)"
+          }
+        ]
+      },
+      {
+        "tableName": "cleanup_rules",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `rawNaturalPrompt` TEXT NOT NULL, `minAgeDays` INTEGER NOT NULL, `maxAgeDays` INTEGER, `targetCategoriesCsv` TEXT NOT NULL, `excludedKeywordsCsv` TEXT NOT NULL, `requiredKeywordsCsv` TEXT NOT NULL, `maxSharpnessScore` INTEGER, `onlyNonBestDuplicates` INTEGER NOT NULL, `minJunkConfidence` REAL NOT NULL, `isEnabled` INTEGER NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `minFileSizeBytes` INTEGER NOT NULL, `minDurationMs` INTEGER NOT NULL, `maxDurationMs` INTEGER, `lastEvaluatedAtEpochMs` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawNaturalPrompt",
+            "columnName": "rawNaturalPrompt",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minAgeDays",
+            "columnName": "minAgeDays",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxAgeDays",
+            "columnName": "maxAgeDays",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "targetCategoriesCsv",
+            "columnName": "targetCategoriesCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "excludedKeywordsCsv",
+            "columnName": "excludedKeywordsCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requiredKeywordsCsv",
+            "columnName": "requiredKeywordsCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxSharpnessScore",
+            "columnName": "maxSharpnessScore",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "onlyNonBestDuplicates",
+            "columnName": "onlyNonBestDuplicates",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minJunkConfidence",
+            "columnName": "minJunkConfidence",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isEnabled",
+            "columnName": "isEnabled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minFileSizeBytes",
+            "columnName": "minFileSizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minDurationMs",
+            "columnName": "minDurationMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxDurationMs",
+            "columnName": "maxDurationMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "lastEvaluatedAtEpochMs",
+            "columnName": "lastEvaluatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "ai_audit_logs",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `timestampEpochMs` INTEGER NOT NULL, `providerId` TEXT NOT NULL, `modelName` TEXT NOT NULL, `photoTitle` TEXT NOT NULL, `downscaledDimension` TEXT NOT NULL, `payloadBytes` INTEGER NOT NULL, `estimatedTokens` INTEGER NOT NULL, `estimatedCostUsd` REAL NOT NULL, `servedFromEncryptedCache` INTEGER NOT NULL, `verdictSummary` TEXT NOT NULL, `promptTokens` INTEGER NOT NULL, `completionTokens` INTEGER NOT NULL, `totalTokens` INTEGER NOT NULL, `tokenUsageSource` TEXT NOT NULL, `requestSucceeded` INTEGER NOT NULL, `providerType` TEXT NOT NULL, `requestType` TEXT NOT NULL, `latencyMs` INTEGER NOT NULL, `endpointUsed` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestampEpochMs",
+            "columnName": "timestampEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "providerId",
+            "columnName": "providerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "modelName",
+            "columnName": "modelName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "photoTitle",
+            "columnName": "photoTitle",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "downscaledDimension",
+            "columnName": "downscaledDimension",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "payloadBytes",
+            "columnName": "payloadBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "estimatedTokens",
+            "columnName": "estimatedTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "estimatedCostUsd",
+            "columnName": "estimatedCostUsd",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "servedFromEncryptedCache",
+            "columnName": "servedFromEncryptedCache",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "verdictSummary",
+            "columnName": "verdictSummary",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "promptTokens",
+            "columnName": "promptTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completionTokens",
+            "columnName": "completionTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalTokens",
+            "columnName": "totalTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tokenUsageSource",
+            "columnName": "tokenUsageSource",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requestSucceeded",
+            "columnName": "requestSucceeded",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "providerType",
+            "columnName": "providerType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requestType",
+            "columnName": "requestType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "latencyMs",
+            "columnName": "latencyMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "endpointUsed",
+            "columnName": "endpointUsed",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "scan_checkpoints",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `phase` TEXT NOT NULL, `discoveredCount` INTEGER NOT NULL, `analyzedCount` INTEGER NOT NULL, `totalCount` INTEGER NOT NULL, `changedCount` INTEGER NOT NULL, `unchangedSkippedCount` INTEGER NOT NULL, `errorCount` INTEGER NOT NULL, `lastProcessedCursorOffset` INTEGER NOT NULL, `lastProcessedUri` TEXT NOT NULL, `startedAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, `isPaused` INTEGER NOT NULL, `isCancelled` INTEGER NOT NULL, `lastErrorSummary` TEXT NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "phase",
+            "columnName": "phase",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "discoveredCount",
+            "columnName": "discoveredCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "analyzedCount",
+            "columnName": "analyzedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalCount",
+            "columnName": "totalCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "changedCount",
+            "columnName": "changedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "unchangedSkippedCount",
+            "columnName": "unchangedSkippedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "errorCount",
+            "columnName": "errorCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastProcessedCursorOffset",
+            "columnName": "lastProcessedCursorOffset",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastProcessedUri",
+            "columnName": "lastProcessedUri",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "startedAtEpochMs",
+            "columnName": "startedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isPaused",
+            "columnName": "isPaused",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isCancelled",
+            "columnName": "isCancelled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastErrorSummary",
+            "columnName": "lastErrorSummary",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "duplicate_pair_exclusions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `uriA` TEXT NOT NULL, `uriB` TEXT NOT NULL, `clusterId` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "uriA",
+            "columnName": "uriA",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "uriB",
+            "columnName": "uriB",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clusterId",
+            "columnName": "clusterId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_duplicate_pair_exclusions_uriA_uriB",
+            "unique": true,
+            "columnNames": [
+              "uriA",
+              "uriB"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_duplicate_pair_exclusions_uriA_uriB` ON `${TABLE_NAME}` (`uriA`, `uriB`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '2d477249f343d83f1802753d4639a174')"
+    ]
+  }
+}

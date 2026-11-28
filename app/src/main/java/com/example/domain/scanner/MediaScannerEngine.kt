@@ -482,7 +482,7 @@ class MediaScannerEngine(
      * Uses FileDescriptor-backed MediaMetadataRetriever first to ensure exact per-URI frame accuracy,
      * with ContentResolver.loadThumbnail as fallback.
      */
-    fun extractVideoThumbnail(context: Context, uri: Uri, durationMs: Long = 0L): Bitmap? {
+    fun extractVideoThumbnail(context: Context, uri: Uri, durationMs: Long = 0L, targetPx: Int = 320): Bitmap? {
         val retriever = MediaMetadataRetriever()
         try {
             var dataSourceSet = false
@@ -500,11 +500,40 @@ class MediaScannerEngine(
             } else {
                 300_000L
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val scaled = retriever.getScaledFrameAtTime(
+                    seekTimeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetPx,
+                    targetPx
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetPx,
+                    targetPx
+                )
+                if (scaled != null) return scaled
+            }
             val frame = retriever.getFrameAtTime(seekTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: retriever.frameAtTime
             if (frame != null) {
-                return frame
+                val w = frame.width.coerceAtLeast(1)
+                val h = frame.height.coerceAtLeast(1)
+                val longest = maxOf(w, h)
+                return if (longest > targetPx) {
+                    val scale = targetPx.toFloat() / longest.toFloat()
+                    val down = Bitmap.createScaledBitmap(
+                        frame,
+                        (w * scale).roundToInt().coerceAtLeast(16),
+                        (h * scale).roundToInt().coerceAtLeast(16),
+                        true
+                    )
+                    if (down !== frame && !frame.isRecycled) frame.recycle()
+                    down
+                } else {
+                    frame
+                }
             }
         } catch (_: Exception) {
             // Fall through to loadThumbnail
@@ -514,7 +543,7 @@ class MediaScannerEngine(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
-                return context.contentResolver.loadThumbnail(uri, Size(384, 384), null)
+                return context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
             }
         }
         return null
@@ -570,12 +599,18 @@ class MediaScannerEngine(
             )
         } else {
             val bitmap = decodeSampledBitmapFromUri(context, metadata.uri, 256)
-            buildAnalyzedPhotoEntity(
-                metadata = metadata,
-                bitmap = bitmap,
-                existingToUpdate = existingToUpdate,
-                videoMultiFrameAnalysis = null
-            )
+            try {
+                buildAnalyzedPhotoEntity(
+                    metadata = metadata,
+                    bitmap = bitmap,
+                    existingToUpdate = existingToUpdate,
+                    videoMultiFrameAnalysis = null
+                )
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled) {
+                    runCatching { bitmap.recycle() }
+                }
+            }
         }
     }
 
@@ -787,21 +822,30 @@ class MediaScannerEngine(
      */
     fun computeDifferenceHash64(bitmap: Bitmap): String {
         val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
-        var bits = 0UL
-        var bitIndex = 0
-        for (y in 0 until 8) {
-            for (x in 0 until 8) {
-                val leftPixel = scaled.getPixel(x, y)
-                val rightPixel = scaled.getPixel(x + 1, y)
-                val leftLuma = (Color.red(leftPixel) * 299 + Color.green(leftPixel) * 587 + Color.blue(leftPixel) * 114) / 1000
-                val rightLuma = (Color.red(rightPixel) * 299 + Color.green(rightPixel) * 587 + Color.blue(rightPixel) * 114) / 1000
-                if (leftLuma > rightLuma) {
-                    bits = bits or (1UL shl bitIndex)
+        try {
+            val pixels = IntArray(9 * 8)
+            scaled.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+            var bits = 0UL
+            var bitIndex = 0
+            for (y in 0 until 8) {
+                val rowOffset = y * 9
+                for (x in 0 until 8) {
+                    val leftPixel = pixels[rowOffset + x]
+                    val rightPixel = pixels[rowOffset + x + 1]
+                    val leftLuma = (Color.red(leftPixel) * 299 + Color.green(leftPixel) * 587 + Color.blue(leftPixel) * 114) / 1000
+                    val rightLuma = (Color.red(rightPixel) * 299 + Color.green(rightPixel) * 587 + Color.blue(rightPixel) * 114) / 1000
+                    if (leftLuma > rightLuma) {
+                        bits = bits or (1UL shl bitIndex)
+                    }
+                    bitIndex++
                 }
-                bitIndex++
+            }
+            return bits.toString(16).padStart(16, '0')
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
             }
         }
-        return bits.toString(16).padStart(16, '0')
     }
 
     /**
@@ -811,10 +855,19 @@ class MediaScannerEngine(
         val size = 16
         val scaled = Bitmap.createScaledBitmap(bitmap, size, size, true)
         val luma = Array(size) { FloatArray(size) }
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                val p = scaled.getPixel(x, y)
-                luma[y][x] = (0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p))
+        try {
+            val pixels = IntArray(size * size)
+            scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+            for (y in 0 until size) {
+                val rowOffset = y * size
+                for (x in 0 until size) {
+                    val p = pixels[rowOffset + x]
+                    luma[y][x] = (0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p))
+                }
+            }
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
             }
         }
 
@@ -854,10 +907,16 @@ class MediaScannerEngine(
         val h = minOf(bitmap.height, 96).coerceAtLeast(8)
         val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
         val gray = IntArray(w * h)
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val p = scaled.getPixel(x, y)
-                gray[y * w + x] = (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000
+        try {
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in 0 until (w * h)) {
+                val p = pixels[i]
+                gray[i] = (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000
+            }
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
             }
         }
 
@@ -893,13 +952,19 @@ class MediaScannerEngine(
         var clippedDark = 0
         var clippedBright = 0
         val totalPixels = w * h
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val p = scaled.getPixel(x, y)
+        try {
+            val pixels = IntArray(totalPixels)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in 0 until totalPixels) {
+                val p = pixels[i]
                 val luma = (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000
                 totalLuma += luma
                 if (luma < 18) clippedDark++
                 if (luma > 242) clippedBright++
+            }
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
             }
         }
         val avgLuma = (totalLuma / totalPixels).toInt()
@@ -914,12 +979,21 @@ class MediaScannerEngine(
         val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
         var centerContrast = 0L
         var centerCount = 0
-        for (y in (h / 4) until (3 * h / 4)) {
-            for (x in (w / 4) until (3 * w / 4)) {
-                val p = scaled.getPixel(x, y)
-                val c = abs(Color.red(p) - Color.blue(p)) + abs(Color.green(p) - Color.red(p))
-                centerContrast += c
-                centerCount++
+        try {
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (y in (h / 4) until (3 * h / 4)) {
+                val rowOffset = y * w
+                for (x in (w / 4) until (3 * w / 4)) {
+                    val p = pixels[rowOffset + x]
+                    val c = abs(Color.red(p) - Color.blue(p)) + abs(Color.green(p) - Color.red(p))
+                    centerContrast += c
+                    centerCount++
+                }
+            }
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
             }
         }
         val avgContrast = if (centerCount > 0) (centerContrast / centerCount).toInt() else 40

@@ -974,4 +974,178 @@ class ExampleRobolectricTest {
         assertEquals(60, geminiUsage.completionTokens)
         assertEquals(470, geminiUsage.totalTokens)
     }
+
+    @Test
+    fun performancePassByteBudgetedCachesDownscalingAndMemoryTrimming_stayWithinBounds() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Verify MediaThumbnailIdentityCache enforces byte budget & downscales oversized bitmaps
+        com.example.ui.components.MediaThumbnailIdentityCache.clearAll()
+        com.example.ui.components.MediaThumbnailIdentityCache.configureMaxBytes(512L * 1024L) // 512 KB budget
+
+        // Insert a full-HD 1920x1080 bitmap into GRID tier (288px max) -> must be downscaled before caching!
+        val fullHdBitmap = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        val cachedBounded = com.example.ui.components.MediaThumbnailIdentityCache.put(
+            identityKey = "test_video_1",
+            bitmap = fullHdBitmap,
+            tier = com.example.ui.components.ThumbnailSizeTier.GRID
+        )
+        assertTrue(maxOf(cachedBounded.width, cachedBounded.height) <= 288)
+        assertTrue(com.example.ui.components.MediaThumbnailIdentityCache.currentBytes <= 512L * 1024L)
+
+        // Insert several more bitmaps to trigger byte-budgeted LRU eviction
+        for (idx in 2..12) {
+            val bmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+            com.example.ui.components.MediaThumbnailIdentityCache.put(
+                identityKey = "test_video_$idx",
+                bitmap = bmp,
+                tier = com.example.ui.components.ThumbnailSizeTier.GRID
+            )
+        }
+        val thumbSnap = com.example.ui.components.MediaThumbnailIdentityCache.statsSnapshot()
+        assertTrue(thumbSnap.currentBytes <= thumbSnap.maxBytes)
+        assertTrue(thumbSnap.evictionCount > 0)
+
+        // 2. Verify VideoStoryboardCache enforces byte budget & downscales frames to STORYBOARD tier (144px)
+        com.example.ui.components.VideoStoryboardCache.clearAll()
+        com.example.ui.components.VideoStoryboardCache.configureMaxBytes(256L * 1024L)
+        val rawFrames = List(4) { Bitmap.createBitmap(800, 450, Bitmap.Config.ARGB_8888) }
+        com.example.ui.components.VideoStoryboardCache.put("storyboard_key_1", rawFrames)
+        val retrievedFrames = com.example.ui.components.VideoStoryboardCache.get("storyboard_key_1")
+        assertNotNull(retrievedFrames)
+        assertTrue(retrievedFrames!!.all { maxOf(it.width, it.height) <= 144 })
+        assertTrue(com.example.ui.components.VideoStoryboardCache.currentBytes <= 256L * 1024L)
+
+        // 3. Verify SharedCoilImageLoader returns a singleton instance
+        val loaderA = com.example.ui.components.SharedCoilImageLoader.get(context)
+        val loaderB = com.example.ui.components.SharedCoilImageLoader.get(context)
+        assertTrue(loaderA === loaderB)
+
+        // 4. Verify MediaCacheManager responds to Android memory pressure (RUNNING_LOW -> trim, RUNNING_CRITICAL -> clear)
+        com.example.ui.components.MediaCacheManager.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        assertTrue(com.example.ui.components.MediaThumbnailIdentityCache.currentBytes <= 128L * 1024L)
+
+        com.example.ui.components.MediaCacheManager.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertEquals(0L, com.example.ui.components.MediaThumbnailIdentityCache.currentBytes)
+        assertEquals(0L, com.example.ui.components.VideoStoryboardCache.currentBytes)
+
+        // 5. Verify active video player counter & diagnostic snapshot
+        com.example.ui.components.RoboPerformanceMonitor.onVideoPlayerActiveChanged(true)
+        assertEquals(1, com.example.ui.components.RoboPerformanceMonitor.getActiveVideoPlayerCount())
+        com.example.ui.components.RoboPerformanceMonitor.onVideoPlayerActiveChanged(false)
+        assertEquals(0, com.example.ui.components.RoboPerformanceMonitor.getActiveVideoPlayerCount())
+
+        val diagReport = com.example.ui.components.RoboPerformanceMonitor.runDiagnosticCheck(context, 2500)
+        assertTrue(diagReport.contains("Heap"))
+        assertTrue(diagReport.contains("ThumbCache"))
+
+        // Restore default cache budgets
+        com.example.ui.components.MediaThumbnailIdentityCache.resetToDefaultBudget()
+        com.example.ui.components.VideoStoryboardCache.resetToDefaultBudget()
+    }
+
+    @Test
+    fun performancePassLibraryDerivedStateIsolationAndSettingsRoboLabDiagnosticsWork() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scanner = MediaScannerEngine()
+
+        // 1. Verify MediaScannerEngine hash & quality functions recycle intermediate scaled bitmaps and leave source bitmap intact
+        val srcBitmap = Bitmap.createBitmap(512, 384, Bitmap.Config.ARGB_8888)
+        srcBitmap.eraseColor(Color.rgb(64, 128, 220))
+        val dHash = scanner.computeDifferenceHash64(srcBitmap)
+        val pHash = scanner.computePerceptualHash64(srcBitmap)
+        val (lapVar, sharp) = scanner.computeLaplacianSharpness(srcBitmap)
+        val exposure = scanner.computeExposureScore(srcBitmap)
+        val framing = scanner.computeFramingScore(srcBitmap)
+
+        assertEquals(16, dHash.length)
+        assertEquals(16, pHash.length)
+        assertTrue(lapVar >= 0f)
+        assertTrue(sharp in 8..99)
+        assertTrue(exposure in 15..98)
+        assertTrue(framing in 35..96)
+        assertFalse(srcBitmap.isRecycled)
+
+        // 2. Verify RoboLab Performance & Memory Diagnostics snapshot captures all required fields
+        com.example.ui.components.RoboPerformanceMonitor.latestScanDurationMs = 142L
+        com.example.ui.components.RoboPerformanceMonitor.lastDashboardDerivationMs = 18L
+        val snapshot = com.example.ui.components.RoboPerformanceMonitor.captureSnapshot(
+            context = context,
+            currentScanPhase = "Scan Complete",
+            librarySize = 5_000
+        )
+        assertTrue(snapshot.javaHeapMaxBytes > 0L)
+        assertEquals("Scan Complete", snapshot.currentScanPhase)
+        assertEquals(5_000, snapshot.librarySize)
+        assertEquals(142L, snapshot.latestScanDurationMs)
+        assertEquals(18L, snapshot.lastDashboardDerivationMs)
+        assertTrue(snapshot.thumbnailCacheStats.maxBytes >= 8L * 1024L * 1024L)
+        assertTrue(snapshot.storyboardCacheStats.maxBytes >= 6L * 1024L * 1024L)
+    }
+
+    @Test
+    fun nanoGptEmbeddingCatalogAndSyntheticTestBitmap_parseConservativelyUnderRobolectric() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cache = com.example.data.security.EncryptedMediaCache(context)
+        val backend = com.example.domain.ai.NanoGptMultimodalEmbeddingBackend(
+            okHttpClient = okhttp3.OkHttpClient(),
+            encryptedCache = cache
+        )
+
+        val sampleCatalogJson = """
+            {
+              "data": [
+                {
+                  "id": "jina-clip-v1",
+                  "name": "Jina CLIP v1",
+                  "description": "Multimodal CLIP embeddings",
+                  "dimensions": 768,
+                  "pricing": { "prompt": "0.04", "unit": "per_million_tokens" }
+                },
+                {
+                  "id": "Qwen3-Embedding-0.6B",
+                  "name": "Qwen3 Embedding 0.6B",
+                  "description": "Text embedding",
+                  "dimensions": 1024,
+                  "pricing": { "prompt": "0.01", "unit": "per_million_tokens" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val models = backend.parseEmbeddingModelsCatalogJson(sampleCatalogJson)
+        assertEquals(2, models.size)
+
+        val jinaClip = models.first { it.id == "jina-clip-v1" }
+        assertEquals("Jina CLIP v1", jinaClip.displayName)
+        assertEquals(768, jinaClip.capabilities.dimensions)
+        assertEquals("768 dimensions", jinaClip.dimensionsLabel)
+        assertEquals("Multimodal model", jinaClip.modalityLabel)
+        assertEquals("$0.04/M", jinaClip.priceLabel)
+        assertTrue(jinaClip.capabilities.supportsText)
+        assertEquals(
+            com.example.domain.ai.CapabilityState.UNCONFIRMED,
+            jinaClip.capabilities.supportsRawImage
+        )
+        assertEquals(
+            com.example.domain.ai.CapabilityState.UNCONFIRMED,
+            jinaClip.capabilities.supportsJointTextImageSpace
+        )
+        assertEquals("Image API: Unconfirmed", jinaClip.imageApiStatusLabel)
+
+        val qwen3 = models.first { it.id == "Qwen3-Embedding-0.6B" }
+        assertEquals(1024, qwen3.capabilities.dimensions)
+        assertEquals("Text embedding", qwen3.modalityLabel)
+        assertEquals("$0.01/M", qwen3.priceLabel)
+        assertEquals(
+            com.example.domain.ai.CapabilityState.UNSUPPORTED,
+            qwen3.capabilities.supportsRawImage
+        )
+
+        // Verify synthetic test bitmap never accesses user media and creates a valid 64x64 pattern
+        val syntheticBmp = backend.generateSyntheticTestBitmap()
+        assertEquals(64, syntheticBmp.width)
+        assertEquals(64, syntheticBmp.height)
+        syntheticBmp.recycle()
+    }
 }

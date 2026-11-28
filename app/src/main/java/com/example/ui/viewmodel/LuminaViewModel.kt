@@ -2,6 +2,8 @@ package com.example.ui.viewmodel
 
 import android.content.IntentSender
 import android.net.Uri
+import android.os.SystemClock
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -33,6 +35,12 @@ import com.example.domain.scanner.MediaCluster
 import com.example.domain.scanner.MediaIdentityVerifier
 import com.example.domain.scanner.ScanProgress
 import com.example.domain.scanner.VerifiedUndoEntry
+import com.example.ui.components.RoboPerformanceMonitor
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +48,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -51,6 +62,7 @@ enum class AppDestination(val route: String, val label: String) {
     TRASH_VAULT("trash_vault", "Review Bin")
 }
 
+@Immutable
 data class SmartCleanupBatch(
     val id: String,
     val title: String,
@@ -62,6 +74,7 @@ data class SmartCleanupBatch(
     val averageConfidence: Float
 )
 
+@Immutable
 data class DuplicateClusterGroup(
     val clusterId: String,
     val title: String,
@@ -82,6 +95,7 @@ data class DuplicateClusterGroup(
         get() = allMembers
 }
 
+@Immutable
 data class UndoTriageRecord(
     val entries: List<VerifiedUndoEntry>,
     val description: String,
@@ -95,6 +109,7 @@ data class UndoTriageRecord(
         get() = entries.map { it.photoId }
 }
 
+@Immutable
 data class PendingSystemDeleteRequest(
     val totalRequestedCount: Int,
     val intentSender: IntentSender,
@@ -104,6 +119,7 @@ data class PendingSystemDeleteRequest(
     val preFailedItems: List<FailedDeletionItem>
 )
 
+@Immutable
 data class SprintSessionState(
     val isActive: Boolean = false,
     val remainingSeconds: Int = 300,
@@ -112,6 +128,127 @@ data class SprintSessionState(
     val recoveredBytesInSprint: Long = 0L
 )
 
+/**
+ * Performance Pass Sections 7, 8 & 9:
+ * Heavy derived library state computed on [Dispatchers.Default] ONLY when the underlying
+ * photo library, automation rules, or cleanup goal changes.
+ * Precomputes all scalar metrics so Compose never iterates lists on the Main thread.
+ */
+@Immutable
+data class LibraryDerivedState(
+    val libraryRevision: Long = 0L,
+    val allPhotos: List<PhotoEntity> = emptyList(),
+    val activePhotos: List<PhotoEntity> = emptyList(),
+    val vaultPhotos: List<PhotoEntity> = emptyList(),
+    val recentPhotos: List<PhotoEntity> = emptyList(),
+    val smartBatches: List<SmartCleanupBatch> = emptyList(),
+    val duplicateClusters: List<DuplicateClusterGroup> = emptyList(),
+    val cleanupRules: List<CleanupRuleEntity> = emptyList(),
+    val ruleEvaluations: List<RuleEvaluationPreview> = emptyList(),
+    val currentGoalPlan: GoalCleanupPlan? = null,
+    val homeSuggestions: List<AiHomeSuggestion> = emptyList(),
+    val totalLibraryBytes: Long = 0L,
+    val vaultRecoverableBytes: Long = 0L,
+    val potentialQueueSavingsBytes: Long = 0L,
+    val totalCleanableBytes: Long = 0L,
+    val unreviewedCount: Int = 0,
+    val photoCount: Int = 0,
+    val videoCount: Int = 0,
+    val folderCount: Int = 0,
+    val peoplePhotoCount: Int = 0,
+    val cleanableBytes: Long = 0L,
+    val vaultBytes: Long = 0L,
+    val reviewedKeepOrVaultCount: Int = 0,
+    val libraryHealthScore: Int = 100,
+    val derivationDurationMs: Long = 0L
+)
+
+@Immutable
+data class AiUsageState(
+    val aiAuditLogs: List<AiAuditLogEntity> = emptyList(),
+    val totalProviderTokens: Long = 0L,
+    val todayUsageSummary: AiUsageSummary = AiUsageSummary(
+        rangeOption = UsageRangeOption.TODAY,
+        totalTokens = 0L,
+        inputTokens = 0L,
+        outputTokens = 0L,
+        requestCount = 0,
+        actualRequestCount = 0,
+        estimatedRequestCount = 0,
+        cachedHitCount = 0,
+        localAnalysisCount = 0,
+        activeProviderLabel = "Custom",
+        activeModelLabel = "gpt-4o-mini"
+    ),
+    val sevenDayUsageSummary: AiUsageSummary = AiUsageSummary(
+        rangeOption = UsageRangeOption.LAST_7_DAYS,
+        totalTokens = 0L,
+        inputTokens = 0L,
+        outputTokens = 0L,
+        requestCount = 0,
+        actualRequestCount = 0,
+        estimatedRequestCount = 0,
+        cachedHitCount = 0,
+        localAnalysisCount = 0,
+        activeProviderLabel = "Custom",
+        activeModelLabel = "gpt-4o-mini"
+    ),
+    val thirtyDayUsageSummary: AiUsageSummary = AiUsageSummary(
+        rangeOption = UsageRangeOption.LAST_30_DAYS,
+        totalTokens = 0L,
+        inputTokens = 0L,
+        outputTokens = 0L,
+        requestCount = 0,
+        actualRequestCount = 0,
+        estimatedRequestCount = 0,
+        cachedHitCount = 0,
+        localAnalysisCount = 0,
+        activeProviderLabel = "Custom",
+        activeModelLabel = "gpt-4o-mini"
+    ),
+    val encryptedCacheEntries: Int = 0,
+    val encryptedCacheHitRate: Int = 96,
+    val encryptedCacheSizeBytes: Long = 0L,
+    val securityStorageDescription: String = ""
+)
+
+@Immutable
+data class ScanUiState(
+    val isScanning: Boolean = false,
+    val scanProgress: ScanProgress = ScanProgress()
+)
+
+@Immutable
+data class ReviewSessionState(
+    val activeQueueIdForSwipe: String? = null,
+    val skippedPhotoIds: Set<Long> = emptySet(),
+    val undoHistory: List<UndoTriageRecord> = emptyList(),
+    val lastUndoRecord: UndoTriageRecord? = null,
+    val sprintState: SprintSessionState = SprintSessionState(),
+    val sessionSavedBytes: Long = 0L,
+    val sessionReviewedCount: Int = 0,
+    val sessionKeptCount: Int = 0,
+    val sessionMovedToBinCount: Int = 0,
+    val customReviewSetTitle: String? = null,
+    val customReviewSetPhotos: List<PhotoEntity>? = null
+)
+
+@Immutable
+data class UiTransientState(
+    val statusBannerMessage: String? = null,
+    val searchQuery: String = "",
+    val selectedCategoryFilter: PhotoCategory? = null,
+    val aiConfig: AiAdapterConfig = AiAdapterConfig(),
+    val goalTargetMegabytes: Int = 500,
+    val pendingSystemDeleteRequest: PendingSystemDeleteRequest? = null,
+    val lastDeletionResult: DeletionResult? = null,
+    val showCleanupReceipt: Boolean = false,
+    val isSprintCompletionReceipt: Boolean = false,
+    val activeNaturalCleanupPlan: NaturalLanguageCleanupPlan? = null,
+    val pendingPrivacyPreview: AiPrivacyPreview? = null
+)
+
+@Immutable
 data class LuminaUiState(
     val isScanning: Boolean = false,
     val scanProgress: ScanProgress = ScanProgress(),
@@ -119,6 +256,7 @@ data class LuminaUiState(
     val allPhotos: List<PhotoEntity> = emptyList(),
     val activePhotos: List<PhotoEntity> = emptyList(),
     val vaultPhotos: List<PhotoEntity> = emptyList(),
+    val recentPhotos: List<PhotoEntity> = emptyList(),
     val smartBatches: List<SmartCleanupBatch> = emptyList(),
     val duplicateClusters: List<DuplicateClusterGroup> = emptyList(),
     val cleanupRules: List<CleanupRuleEntity> = emptyList(),
@@ -190,30 +328,36 @@ data class LuminaUiState(
     val sessionKeptCount: Int = 0,
     val sessionMovedToBinCount: Int = 0,
     val showCleanupReceipt: Boolean = false,
-    val isSprintCompletionReceipt: Boolean = false
-) {
-    val totalLibraryBytes: Long
-        get() = allPhotos.sumOf { it.fileSizeBytes }
+    val isSprintCompletionReceipt: Boolean = false,
+    // Precomputed scalar metrics (Performance Pass Section 9): O(1) access in Compose
+    val totalLibraryBytes: Long = allPhotos.sumOf { it.fileSizeBytes },
+    val vaultRecoverableBytes: Long = vaultPhotos.sumOf { it.fileSizeBytes },
+    val potentialQueueSavingsBytes: Long = activePhotos
+        .filter {
+            (it.junkConfidence >= 0.60f || (it.duplicateClusterId != null && !it.isBestShotInCluster)) &&
+                !it.isBestShotInCluster &&
+                !it.sentimentalProtected
+        }
+        .sumOf { it.fileSizeBytes },
+    val totalCleanableBytes: Long = potentialQueueSavingsBytes + vaultRecoverableBytes,
+    val unreviewedCount: Int = activePhotos.count { it.triageStatusEnum == TriageStatus.UNREVIEWED },
+    val photoCount: Int = allPhotos.count { !it.isVideo },
+    val videoCount: Int = allPhotos.count { it.isVideo },
+    val folderCount: Int = allPhotos.map { it.folderName }.distinct().size,
+    val peoplePhotoCount: Int = allPhotos.count {
+        it.categoryEnum == PhotoCategory.PEOPLE || it.categoryEnum == PhotoCategory.PET
+    },
+    val cleanableBytes: Long = totalCleanableBytes,
+    val vaultBytes: Long = vaultRecoverableBytes,
+    val reviewedKeepOrVaultCount: Int = allPhotos.count { it.triageStatusEnum != TriageStatus.UNREVIEWED },
+    val libraryHealthScore: Int = if (allPhotos.isNotEmpty()) {
+        ((reviewedKeepOrVaultCount * 100f) / allPhotos.size.toFloat()).roundToInt().coerceIn(18, 100)
+    } else 100,
+    val libraryRevision: Long = 0L,
+    val lastDerivationDurationMs: Long = 0L
+)
 
-    val vaultRecoverableBytes: Long
-        get() = vaultPhotos.sumOf { it.fileSizeBytes }
-
-    val potentialQueueSavingsBytes: Long
-        get() = activePhotos
-            .filter {
-                (it.junkConfidence >= 0.60f || (it.duplicateClusterId != null && !it.isBestShotInCluster)) &&
-                    !it.isBestShotInCluster &&
-                    !it.sentimentalProtected
-            }
-            .sumOf { it.fileSizeBytes }
-
-    val totalCleanableBytes: Long
-        get() = potentialQueueSavingsBytes + vaultRecoverableBytes
-
-    val unreviewedCount: Int
-        get() = activePhotos.count { it.triageStatusEnum == TriageStatus.UNREVIEWED }
-}
-
+@OptIn(ExperimentalCoroutinesApi::class)
 class LuminaViewModel(
     private val repository: LuminaRepository
 ) : ViewModel() {
@@ -245,179 +389,421 @@ class LuminaViewModel(
     private val _customReviewSetPhotos = MutableStateFlow<List<PhotoEntity>?>(null)
 
     private var sprintTimerJob: Job? = null
+    private val libraryRevisionSequence = AtomicLong(0L)
+    private val libraryDerivationCounter = AtomicInteger(0)
 
-    private data class CoreFlowsBundle(
+    /**
+     * Exposes how many times heavy library derivation has executed.
+     * Used by RoboLab diagnostics and unit tests to verify that sprint timer ticks,
+     * search typing, and scan progress updates do NOT trigger library re-clustering.
+     */
+    val libraryDerivationCount: Int
+        get() = libraryDerivationCounter.get()
+
+    private data class LibraryInputs(
         val photos: List<PhotoEntity>,
         val rules: List<CleanupRuleEntity>,
-        val logs: List<AiAuditLogEntity>,
-        val totalTokens: Long
+        val goalMb: Int
     )
 
-    private data class FilterStateBundle(
-        val isScanning: Boolean,
-        val banner: String?,
-        val query: String,
-        val category: PhotoCategory?,
-        val swipeQueueId: String?,
-        val skippedIds: Set<Long>,
-        val aiCfg: AiAdapterConfig,
-        val undoStack: List<UndoTriageRecord>,
-        val pendingDelete: PendingSystemDeleteRequest?,
-        val lastDeleteResult: DeletionResult?,
-        val sprint: SprintSessionState,
-        val goalMb: Int,
-        val sessionSaved: Long,
-        val sessionReviewed: Int,
-        val sessionKept: Int,
-        val sessionMovedToBin: Int,
-        val showReceipt: Boolean,
-        val sprintReceipt: Boolean,
-        val activeCleanupPlan: NaturalLanguageCleanupPlan?,
-        val pendingPrivacy: AiPrivacyPreview?,
-        val customReviewTitle: String?,
-        val customReviewPhotos: List<PhotoEntity>?
-    )
-
-    private val coreBundleFlow = combine(
+    /**
+     * Domain 1: Heavy LibraryDerivedState computed on [Dispatchers.Default] ONLY when
+     * `allPhotosFlow`, `cleanupRulesFlow`, or `_goalTargetMb` actually changes.
+     */
+    val libraryDerivedState: StateFlow<LibraryDerivedState> = combine(
         repository.allPhotosFlow,
         repository.cleanupRulesFlow,
+        _goalTargetMb
+    ) { photos, rules, goalMb ->
+        LibraryInputs(photos, rules, goalMb)
+    }
+        .distinctUntilChanged()
+        .mapLatest { input ->
+            computeLibraryDerivedState(input.photos, input.rules, input.goalMb)
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = LibraryDerivedState()
+        )
+
+    private data class AiUsageInputs(
+        val logs: List<AiAuditLogEntity>,
+        val totalTokens: Long,
+        val aiCfg: AiAdapterConfig
+    )
+
+    /**
+     * Domain 2: AI Usage & Encrypted Cache State computed on [Dispatchers.Default] ONLY when
+     * audit logs, token counter, or AI config changes.
+     */
+    val aiUsageState: StateFlow<AiUsageState> = combine(
         repository.aiAuditLogsFlow,
-        repository.totalProviderTokensFlow
-    ) { photos, rules, logs, tokens ->
-        CoreFlowsBundle(photos, rules, logs, tokens)
+        repository.totalProviderTokensFlow,
+        _aiConfig
+    ) { logs, tokens, cfg ->
+        AiUsageInputs(logs, tokens, cfg)
     }
-
-    private val filterBundleFlow = combine(
-        combine(_isScanning, _statusMessage, _searchQuery, _selectedCategory) { a, b, c, d ->
-            listOf(a, b, c, d)
-        },
-        combine(_activeSwipeQueueId, _skippedPhotoIds, _aiConfig, _undoHistory) { e, f, g, h ->
-            listOf(e, f, g, h)
-        },
-        combine(_sprintState, _goalTargetMb, _sessionSavedBytes, _sessionReviewedCount) { i, j, k, l ->
-            listOf(i, j, k, l)
-        },
-        combine(_pendingSystemDelete, _lastDeletionResult, _activeNaturalCleanupPlan, _pendingPrivacyPreview) { m, n, o, p ->
-            listOf(m, n, o, p)
-        },
-        combine(
-            combine(_customReviewSetTitle, _customReviewSetPhotos) { q, r -> listOf(q, r) },
-            combine(_sessionKeptCount, _sessionMovedToBinCount, _showCleanupReceipt, _isSprintCompletionReceipt) { s, t, u, v ->
-                listOf(s, t, u, v)
-            }
-        ) { customPair, receiptQuad ->
-            customPair + receiptQuad
+        .distinctUntilChanged()
+        .mapLatest { input ->
+            val today = AiWorkflowsAndUsageEngine.computeTodayUsageSummary(
+                allLogs = input.logs,
+                activeConfig = input.aiCfg
+            )
+            val sevenDay = AiWorkflowsAndUsageEngine.computeUsageSummary(
+                allLogs = input.logs,
+                rangeOption = UsageRangeOption.LAST_7_DAYS,
+                activeConfig = input.aiCfg
+            )
+            val thirtyDay = AiWorkflowsAndUsageEngine.computeUsageSummary(
+                allLogs = input.logs,
+                rangeOption = UsageRangeOption.LAST_30_DAYS,
+                activeConfig = input.aiCfg
+            )
+            AiUsageState(
+                aiAuditLogs = input.logs,
+                totalProviderTokens = input.totalTokens,
+                todayUsageSummary = today,
+                sevenDayUsageSummary = sevenDay,
+                thirtyDayUsageSummary = thirtyDay,
+                encryptedCacheEntries = repository.encryptedCache.entryCount(),
+                encryptedCacheHitRate = repository.encryptedCache.hitRatePercent(),
+                encryptedCacheSizeBytes = repository.encryptedCache.encryptedSizeBytes(),
+                securityStorageDescription = repository.encryptedCache.securityStorageDescription()
+            )
         }
-    ) { first, second, third, fourth, fifth ->
-        @Suppress("UNCHECKED_CAST")
-        FilterStateBundle(
-            isScanning = first[0] as Boolean,
-            banner = first[1] as String?,
-            query = first[2] as String,
-            category = first[3] as PhotoCategory?,
-            swipeQueueId = second[0] as String?,
-            skippedIds = second[1] as Set<Long>,
-            aiCfg = second[2] as AiAdapterConfig,
-            undoStack = second[3] as List<UndoTriageRecord>,
-            pendingDelete = fourth[0] as PendingSystemDeleteRequest?,
-            lastDeleteResult = fourth[1] as DeletionResult?,
-            sprint = third[0] as SprintSessionState,
-            goalMb = third[1] as Int,
-            sessionSaved = third[2] as Long,
-            sessionReviewed = third[3] as Int,
-            activeCleanupPlan = fourth[2] as NaturalLanguageCleanupPlan?,
-            pendingPrivacy = fourth[3] as AiPrivacyPreview?,
-            customReviewTitle = fifth[0] as String?,
-            customReviewPhotos = fifth[1] as List<PhotoEntity>?,
-            sessionKept = fifth[2] as Int,
-            sessionMovedToBin = fifth[3] as Int,
-            showReceipt = fifth[4] as Boolean,
-            sprintReceipt = fifth[5] as Boolean
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = AiUsageState()
         )
-    }
 
-    val uiState: StateFlow<LuminaUiState> = combine(
-        coreBundleFlow,
-        filterBundleFlow,
+    /**
+     * Domain 3: Scan Progress State (isolated so progress bar ticks never trigger library clustering).
+     */
+    val scanUiState: StateFlow<ScanUiState> = combine(
+        _isScanning,
         repository.scanProgressFlow
-    ) { core, filter, scanProgress ->
-        val activePhotos = core.photos.filter { it.triageStatusEnum != TriageStatus.TRASH_VAULT }
-        val vaultPhotos = core.photos.filter { it.triageStatusEnum == TriageStatus.TRASH_VAULT }
-
-        val smartBatches = buildSmartBatches(activePhotos)
-        val duplicateClusters = buildDuplicateClusters(activePhotos)
-        val ruleEvaluations = core.rules.map { rule ->
-            NaturalLanguageRuleEngine.evaluateRule(rule, core.photos)
+    ) { scanning, progress ->
+        val active = scanning || progress.isActive
+        if (active) {
+            RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.SCANNING)
         }
-        val goalPlan = NaturalLanguageRuleEngine.buildCleanupGoalPlan(
-            targetBytes = filter.goalMb * 1_000_000L,
-            allPhotos = core.photos
-        )
-        val todayUsage = AiWorkflowsAndUsageEngine.computeTodayUsageSummary(
-            allLogs = core.logs,
-            activeConfig = filter.aiCfg
-        )
-        val sevenDayUsage = AiWorkflowsAndUsageEngine.computeUsageSummary(
-            allLogs = core.logs,
-            rangeOption = UsageRangeOption.LAST_7_DAYS,
-            activeConfig = filter.aiCfg
-        )
-        val thirtyDayUsage = AiWorkflowsAndUsageEngine.computeUsageSummary(
-            allLogs = core.logs,
-            rangeOption = UsageRangeOption.LAST_30_DAYS,
-            activeConfig = filter.aiCfg
-        )
-        val suggestions = AiWorkflowsAndUsageEngine.generateHomeSuggestions(activePhotos)
-
-        LuminaUiState(
-            isScanning = filter.isScanning || scanProgress.isActive,
-            scanProgress = scanProgress,
-            statusBannerMessage = filter.banner,
-            allPhotos = core.photos,
-            activePhotos = activePhotos,
-            vaultPhotos = vaultPhotos,
-            smartBatches = smartBatches,
-            duplicateClusters = duplicateClusters,
-            cleanupRules = core.rules,
-            ruleEvaluations = ruleEvaluations,
-            aiAuditLogs = core.logs,
-            totalProviderTokens = core.totalTokens,
-            aiConfig = filter.aiCfg,
-            todayUsageSummary = todayUsage,
-            sevenDayUsageSummary = sevenDayUsage,
-            thirtyDayUsageSummary = thirtyDayUsage,
-            homeSuggestions = suggestions,
-            activeNaturalCleanupPlan = filter.activeCleanupPlan,
-            pendingPrivacyPreview = filter.pendingPrivacy,
-            customReviewSetTitle = filter.customReviewTitle,
-            customReviewSetPhotos = filter.customReviewPhotos,
-            encryptedCacheEntries = repository.encryptedCache.entryCount(),
-            encryptedCacheHitRate = repository.encryptedCache.hitRatePercent(),
-            encryptedCacheSizeBytes = repository.encryptedCache.encryptedSizeBytes(),
-            securityStorageDescription = repository.encryptedCache.securityStorageDescription(),
-            searchQuery = filter.query,
-            selectedCategoryFilter = filter.category,
-            activeQueueIdForSwipe = filter.swipeQueueId,
-            skippedPhotoIds = filter.skippedIds,
-            undoHistory = filter.undoStack,
-            lastUndoRecord = filter.undoStack.firstOrNull(),
-            pendingSystemDeleteRequest = filter.pendingDelete,
-            lastDeletionResult = filter.lastDeleteResult,
-            sprintState = filter.sprint,
-            goalTargetMegabytes = filter.goalMb,
-            currentGoalPlan = goalPlan,
-            sessionSavedBytes = filter.sessionSaved,
-            sessionReviewedCount = filter.sessionReviewed,
-            sessionKeptCount = filter.sessionKept,
-            sessionMovedToBinCount = filter.sessionMovedToBin,
-            showCleanupReceipt = filter.showReceipt,
-            isSprintCompletionReceipt = filter.sprintReceipt
+        ScanUiState(
+            isScanning = active,
+            scanProgress = progress
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
+        initialValue = ScanUiState(isScanning = true)
+    )
+
+    private data class SessionCountersSlice(
+        val savedBytes: Long,
+        val reviewedCount: Int,
+        val keptCount: Int,
+        val movedToBinCount: Int
+    )
+
+    private data class CustomReviewSlice(
+        val queueId: String?,
+        val skippedIds: Set<Long>,
+        val customTitle: String?,
+        val customPhotos: List<PhotoEntity>?
+    )
+
+    /**
+     * Domain 4: Review Session State (sprint timer, undo stack, session counters, active queue).
+     * Isolated from LibraryDerivedState so `5:00 -> 4:59` sprint ticks are O(1) scalar updates.
+     */
+    val reviewSessionState: StateFlow<ReviewSessionState> = combine(
+        _undoHistory,
+        _sprintState,
+        combine(
+            _sessionSavedBytes,
+            _sessionReviewedCount,
+            _sessionKeptCount,
+            _sessionMovedToBinCount
+        ) { saved, reviewed, kept, binned ->
+            SessionCountersSlice(saved, reviewed, kept, binned)
+        },
+        combine(
+            _activeSwipeQueueId,
+            _skippedPhotoIds,
+            _customReviewSetTitle,
+            _customReviewSetPhotos
+        ) { qId, skipped, cTitle, cPhotos ->
+            CustomReviewSlice(qId, skipped, cTitle, cPhotos)
+        }
+    ) { undoStack, sprint, counters, customSlice ->
+        ReviewSessionState(
+            activeQueueIdForSwipe = customSlice.queueId,
+            skippedPhotoIds = customSlice.skippedIds,
+            undoHistory = undoStack,
+            lastUndoRecord = undoStack.firstOrNull(),
+            sprintState = sprint,
+            sessionSavedBytes = counters.savedBytes,
+            sessionReviewedCount = counters.reviewedCount,
+            sessionKeptCount = counters.keptCount,
+            sessionMovedToBinCount = counters.movedToBinCount,
+            customReviewSetTitle = customSlice.customTitle,
+            customReviewSetPhotos = customSlice.customPhotos
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = ReviewSessionState()
+    )
+
+    private data class FilterBarSlice(
+        val banner: String?,
+        val query: String,
+        val category: PhotoCategory?,
+        val aiCfg: AiAdapterConfig,
+        val goalMb: Int
+    )
+
+    private data class ModalStateSlice(
+        val pendingDelete: PendingSystemDeleteRequest?,
+        val lastDeleteResult: DeletionResult?,
+        val showReceipt: Boolean,
+        val sprintReceipt: Boolean,
+        val activeCleanupPlan: NaturalLanguageCleanupPlan?,
+        val pendingPrivacy: AiPrivacyPreview?
+    )
+
+    /**
+     * Domain 5: Transient UI State (search query, selected category, banners, modals).
+     */
+    val uiTransientState: StateFlow<UiTransientState> = combine(
+        combine(
+            _statusMessage,
+            _searchQuery,
+            _selectedCategory,
+            _aiConfig,
+            _goalTargetMb
+        ) { banner, query, category, aiCfg, goalMb ->
+            FilterBarSlice(banner, query, category, aiCfg, goalMb)
+        },
+        combine(
+            combine(_pendingSystemDelete, _lastDeletionResult, _showCleanupReceipt) { pd, ldr, sr ->
+                Triple(pd, ldr, sr)
+            },
+            combine(_isSprintCompletionReceipt, _activeNaturalCleanupPlan, _pendingPrivacyPreview) { scr, ncp, pp ->
+                Triple(scr, ncp, pp)
+            }
+        ) { delTriple, planTriple ->
+            ModalStateSlice(
+                pendingDelete = delTriple.first,
+                lastDeleteResult = delTriple.second,
+                showReceipt = delTriple.third,
+                sprintReceipt = planTriple.first,
+                activeCleanupPlan = planTriple.second,
+                pendingPrivacy = planTriple.third
+            )
+        }
+    ) { filterSlice, modalSlice ->
+        UiTransientState(
+            statusBannerMessage = filterSlice.banner,
+            searchQuery = filterSlice.query,
+            selectedCategoryFilter = filterSlice.category,
+            aiConfig = filterSlice.aiCfg,
+            goalTargetMegabytes = filterSlice.goalMb,
+            pendingSystemDeleteRequest = modalSlice.pendingDelete,
+            lastDeletionResult = modalSlice.lastDeleteResult,
+            showCleanupReceipt = modalSlice.showReceipt,
+            isSprintCompletionReceipt = modalSlice.sprintReceipt,
+            activeNaturalCleanupPlan = modalSlice.activeCleanupPlan,
+            pendingPrivacyPreview = modalSlice.pendingPrivacy
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = UiTransientState()
+    )
+
+    /**
+     * Unified UI state assembled via O(1) field copies from the 5 independent domain StateFlows.
+     */
+    val uiState: StateFlow<LuminaUiState> = combine(
+        libraryDerivedState,
+        aiUsageState,
+        scanUiState,
+        reviewSessionState,
+        uiTransientState
+    ) { lib, ai, scan, session, transient ->
+        LuminaUiState(
+            isScanning = scan.isScanning,
+            scanProgress = scan.scanProgress,
+            statusBannerMessage = transient.statusBannerMessage,
+            allPhotos = lib.allPhotos,
+            activePhotos = lib.activePhotos,
+            vaultPhotos = lib.vaultPhotos,
+            recentPhotos = lib.recentPhotos,
+            smartBatches = lib.smartBatches,
+            duplicateClusters = lib.duplicateClusters,
+            cleanupRules = lib.cleanupRules,
+            ruleEvaluations = lib.ruleEvaluations,
+            aiAuditLogs = ai.aiAuditLogs,
+            totalProviderTokens = ai.totalProviderTokens,
+            aiConfig = transient.aiConfig,
+            todayUsageSummary = ai.todayUsageSummary,
+            sevenDayUsageSummary = ai.sevenDayUsageSummary,
+            thirtyDayUsageSummary = ai.thirtyDayUsageSummary,
+            homeSuggestions = lib.homeSuggestions,
+            activeNaturalCleanupPlan = transient.activeNaturalCleanupPlan,
+            pendingPrivacyPreview = transient.pendingPrivacyPreview,
+            customReviewSetTitle = session.customReviewSetTitle,
+            customReviewSetPhotos = session.customReviewSetPhotos,
+            encryptedCacheEntries = ai.encryptedCacheEntries,
+            encryptedCacheHitRate = ai.encryptedCacheHitRate,
+            encryptedCacheSizeBytes = ai.encryptedCacheSizeBytes,
+            securityStorageDescription = ai.securityStorageDescription,
+            searchQuery = transient.searchQuery,
+            selectedCategoryFilter = transient.selectedCategoryFilter,
+            activeQueueIdForSwipe = session.activeQueueIdForSwipe,
+            skippedPhotoIds = session.skippedPhotoIds,
+            undoHistory = session.undoHistory,
+            lastUndoRecord = session.lastUndoRecord,
+            pendingSystemDeleteRequest = transient.pendingSystemDeleteRequest,
+            lastDeletionResult = transient.lastDeletionResult,
+            sprintState = session.sprintState,
+            goalTargetMegabytes = transient.goalTargetMegabytes,
+            currentGoalPlan = lib.currentGoalPlan,
+            sessionSavedBytes = session.sessionSavedBytes,
+            sessionReviewedCount = session.sessionReviewedCount,
+            sessionKeptCount = session.sessionKeptCount,
+            sessionMovedToBinCount = session.sessionMovedToBinCount,
+            showCleanupReceipt = transient.showCleanupReceipt,
+            isSprintCompletionReceipt = transient.isSprintCompletionReceipt,
+            totalLibraryBytes = lib.totalLibraryBytes,
+            vaultRecoverableBytes = lib.vaultRecoverableBytes,
+            potentialQueueSavingsBytes = lib.potentialQueueSavingsBytes,
+            totalCleanableBytes = lib.totalCleanableBytes,
+            unreviewedCount = lib.unreviewedCount,
+            photoCount = lib.photoCount,
+            videoCount = lib.videoCount,
+            folderCount = lib.folderCount,
+            peoplePhotoCount = lib.peoplePhotoCount,
+            cleanableBytes = lib.cleanableBytes,
+            vaultBytes = lib.vaultBytes,
+            reviewedKeepOrVaultCount = lib.reviewedKeepOrVaultCount,
+            libraryHealthScore = lib.libraryHealthScore,
+            libraryRevision = lib.libraryRevision,
+            lastDerivationDurationMs = lib.derivationDurationMs
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
         initialValue = LuminaUiState(isScanning = true)
     )
+
+    internal fun computeLibraryDerivedState(
+        photos: List<PhotoEntity>,
+        rules: List<CleanupRuleEntity>,
+        goalMb: Int
+    ): LibraryDerivedState {
+        val startMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.currentTimeMillis())
+        libraryDerivationCounter.incrementAndGet()
+        val rev = libraryRevisionSequence.incrementAndGet()
+
+        val activePhotos = ArrayList<PhotoEntity>(photos.size)
+        val vaultPhotos = ArrayList<PhotoEntity>()
+        var totalLibBytes = 0L
+        var vaultBytes = 0L
+        var potentialQueueBytes = 0L
+        var unreviewedCnt = 0
+        var photoCnt = 0
+        var videoCnt = 0
+        var peopleCnt = 0
+        var reviewedCnt = 0
+        val folderNames = HashSet<String>()
+
+        for (item in photos) {
+            totalLibBytes += item.fileSizeBytes
+            if (item.isVideo) videoCnt++ else photoCnt++
+            if (item.folderName.isNotBlank()) folderNames.add(item.folderName)
+            val cat = item.categoryEnum
+            if (cat == PhotoCategory.PEOPLE || cat == PhotoCategory.PET) {
+                peopleCnt++
+            }
+            val status = item.triageStatusEnum
+            if (status != TriageStatus.UNREVIEWED) {
+                reviewedCnt++
+            }
+            if (status == TriageStatus.TRASH_VAULT) {
+                vaultPhotos.add(item)
+                vaultBytes += item.fileSizeBytes
+            } else {
+                activePhotos.add(item)
+                if (status == TriageStatus.UNREVIEWED) {
+                    unreviewedCnt++
+                }
+                val isCandidate = (item.junkConfidence >= 0.60f ||
+                    (item.duplicateClusterId != null && !item.isBestShotInCluster)) &&
+                    !item.isBestShotInCluster &&
+                    !item.sentimentalProtected
+                if (isCandidate) {
+                    potentialQueueBytes += item.fileSizeBytes
+                }
+            }
+        }
+
+        val smartBatches = buildSmartBatches(activePhotos)
+        val duplicateClusters = buildDuplicateClusters(activePhotos)
+        val ruleEvaluations = rules.map { rule ->
+            NaturalLanguageRuleEngine.evaluateRule(rule, photos)
+        }
+        val goalPlan = NaturalLanguageRuleEngine.buildCleanupGoalPlan(
+            targetBytes = goalMb * 1_000_000L,
+            allPhotos = photos
+        )
+        val suggestions = AiWorkflowsAndUsageEngine.generateHomeSuggestions(activePhotos)
+        val recentPhotos = activePhotos
+            .sortedByDescending { it.dateTakenEpochMs }
+            .take(8)
+        val totalCleanable = potentialQueueBytes + vaultBytes
+        val healthScore = if (photos.isNotEmpty()) {
+            ((reviewedCnt * 100f) / photos.size.toFloat()).roundToInt().coerceIn(18, 100)
+        } else {
+            100
+        }
+
+        val endMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.currentTimeMillis())
+        val elapsed = (endMs - startMs).coerceAtLeast(0L)
+        RoboPerformanceMonitor.lastDashboardDerivationMs = elapsed
+
+        return LibraryDerivedState(
+            libraryRevision = rev,
+            allPhotos = photos,
+            activePhotos = activePhotos,
+            vaultPhotos = vaultPhotos,
+            recentPhotos = recentPhotos,
+            smartBatches = smartBatches,
+            duplicateClusters = duplicateClusters,
+            cleanupRules = rules,
+            ruleEvaluations = ruleEvaluations,
+            currentGoalPlan = goalPlan,
+            homeSuggestions = suggestions,
+            totalLibraryBytes = totalLibBytes,
+            vaultRecoverableBytes = vaultBytes,
+            potentialQueueSavingsBytes = potentialQueueBytes,
+            totalCleanableBytes = totalCleanable,
+            unreviewedCount = unreviewedCnt,
+            photoCount = photoCnt,
+            videoCount = videoCnt,
+            folderCount = folderNames.size,
+            peoplePhotoCount = peopleCnt,
+            cleanableBytes = totalCleanable,
+            vaultBytes = vaultBytes,
+            reviewedKeepOrVaultCount = reviewedCnt,
+            libraryHealthScore = healthScore,
+            derivationDurationMs = elapsed
+        )
+    }
 
     init {
         viewModelScope.launch {
@@ -1017,6 +1403,32 @@ class LuminaViewModel(
         catalogOverride: com.example.domain.ai.EndpointModelCatalogResult? = null
     ): AiConnectionTestResult {
         return repository.testAiConnection(config, catalogOverride)
+    }
+
+    suspend fun fetchNanoGptEmbeddingModels(
+        rawEndpoint: String = "",
+        apiKeyOverride: String = "",
+        forceRefresh: Boolean = false
+    ): com.example.domain.ai.EmbeddingModelCatalogResult {
+        return repository.fetchNanoGptEmbeddingModels(
+            rawEndpoint = rawEndpoint,
+            apiKeyOverride = apiKeyOverride,
+            forceRefresh = forceRefresh
+        )
+    }
+
+    suspend fun testNanoGptEmbeddingModel(
+        model: com.example.domain.ai.DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ): com.example.domain.ai.EmbeddingTestProbeResult {
+        return repository.testNanoGptEmbeddingModel(
+            model = model,
+            modelIdOverride = modelIdOverride,
+            rawEndpoint = rawEndpoint,
+            apiKeyOverride = apiKeyOverride
+        )
     }
 
     private fun buildSmartBatches(activePhotos: List<PhotoEntity>): List<SmartCleanupBatch> {

@@ -91,28 +91,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-/**
- * Compact, downscaled storyboard frame cache keyed strictly by `PhotoEntity.stableIdentityKey`.
- * Stores only small 128px storyboard strips (never full-resolution bitmaps) to keep memory usage low.
- */
-object VideoStoryboardCache {
-    private val cache = object : LruCache<String, List<Bitmap>>(36) {}
-
-    @Synchronized
-    fun get(identityKey: String): List<Bitmap>? = cache.get(identityKey)
-
-    @Synchronized
-    fun put(identityKey: String, frames: List<Bitmap>) {
-        if (frames.isNotEmpty()) {
-            cache.put(identityKey, frames)
-        }
-    }
-
-    @Synchronized
-    fun evict(identityKey: String) {
-        cache.remove(identityKey)
-    }
-}
+// Uses the top-level byte-budgeted VideoStoryboardCache from MediaCacheManager.kt
+// (Performance Pass Section 4: 6–12 MB byte cap with diagnostic stats).
 
 /**
  * Extracts 5 compact downscaled storyboard frames (`10%, 30%, 50%, 70%, 90%`) for [photo]
@@ -129,6 +109,7 @@ suspend fun loadVideoStoryboardFrames(
     val uri = runCatching { Uri.parse(photo.uriString) }.getOrNull() ?: return@withContext emptyList()
     val retriever = MediaMetadataRetriever()
     val extracted = mutableListOf<Bitmap>()
+    val targetPx = ThumbnailSizeTier.STORYBOARD.maxDimensionPx
     try {
         var dsSet = false
         runCatching {
@@ -165,15 +146,24 @@ suspend fun loadVideoStoryboardFrames(
                     retriever.getScaledFrameAtTime(
                         seekUs,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        128,
-                        128
-                    ) ?: retriever.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        targetPx,
+                        targetPx
+                    )
                 } else {
-                    retriever.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    null
+                } ?: run {
+                    val raw = retriever.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    if (raw != null) {
+                        val down = VideoSignatureAnalyzer.downscaleForStoryboard(raw, targetPx)
+                        if (down !== raw && !raw.isRecycled) raw.recycle()
+                        down
+                    } else {
+                        null
+                    }
                 }
             }.getOrNull()
             if (frame != null) {
-                extracted += VideoSignatureAnalyzer.downscaleForStoryboard(frame, 128)
+                extracted += VideoSignatureAnalyzer.downscaleForStoryboard(frame, targetPx)
             }
         }
     } catch (_: Exception) {
@@ -517,6 +507,7 @@ private fun VideoPlayerSurface(
 
     // Lifecycle observer: pause cleanly when app goes to background or screen stops
     DisposableEffect(identityKey, lifecycleOwner) {
+        RoboPerformanceMonitor.onVideoPlayerActiveChanged(true)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
@@ -538,6 +529,7 @@ private fun VideoPlayerSurface(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            RoboPerformanceMonitor.onVideoPlayerActiveChanged(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
             runCatching {
                 videoViewRef?.stopPlayback()
@@ -656,6 +648,7 @@ private fun VideoPlayerSurface(
                     photo = photo,
                     showBadges = false,
                     contentScale = ContentScale.Fit,
+                    sizeTier = ThumbnailSizeTier.DETAIL,
                     modifier = Modifier
                         .fillMaxSize()
                         .clickable { togglePlayPause() }

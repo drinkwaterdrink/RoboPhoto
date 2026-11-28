@@ -452,9 +452,17 @@ fun LuminaApp(
             onTestConnection = { draftConfig, catalogOverride ->
                 viewModel.testAiConnection(draftConfig, catalogOverride)
             },
+            onFetchEmbeddingModels = { endpoint, apiKey, forceRefresh ->
+                viewModel.fetchNanoGptEmbeddingModels(endpoint, apiKey, forceRefresh)
+            },
+            onTestEmbeddingModel = { model, modelId, endpoint, apiKey ->
+                viewModel.testNanoGptEmbeddingModel(model, modelId, endpoint, apiKey)
+            },
             onSaveConfig = { viewModel.updateAiAdapterConfig(it) },
             onRunBatchAiPass = { viewModel.requestBatchByokAiPass() },
             onClearEncryptedCache = { viewModel.clearEncryptedCache() },
+            currentScanPhase = uiState.scanProgress.phase.displayLabel,
+            librarySize = uiState.activePhotos.size + uiState.vaultPhotos.size,
             onDismiss = { showByokSheet = false }
         )
     }

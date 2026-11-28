@@ -34,6 +34,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import com.example.ui.components.RoboPerformanceMonitor
+import com.example.ui.components.ThumbnailSizeTier
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -267,6 +271,19 @@ fun DuplicatesScreen(
         }
     }
 
+    val collectionsListState = rememberLazyListState()
+    LaunchedEffect(collectionsListState.isScrollInProgress) {
+        if (collectionsListState.isScrollInProgress) {
+            RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.COLLECTIONS_SCROLL)
+        } else if (RoboPerformanceMonitor.currentUiState == RoboPerformanceMonitor.UiPerfState.COLLECTIONS_SCROLL) {
+            RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.IDLE)
+        }
+    }
+
+    val lazySmartPhotoRows = remember(displayedSmartPhotos) {
+        displayedSmartPhotos.chunked(3)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -274,6 +291,7 @@ fun DuplicatesScreen(
             .testTag("duplicates_screen")
     ) {
         LazyColumn(
+            state = collectionsListState,
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 680.dp)
@@ -565,6 +583,7 @@ fun DuplicatesScreen(
                                             photo = coverPhoto,
                                             showBadges = false,
                                             cornerRadius = 12.dp,
+                                            sizeTier = ThumbnailSizeTier.MICRO,
                                             modifier = Modifier.size(64.dp)
                                         )
                                     } else {
@@ -640,7 +659,7 @@ fun DuplicatesScreen(
                 }
 
                 if (displayedSmartPhotos.isEmpty()) {
-                    item {
+                    item(key = "smart_col_empty", contentType = "empty_state") {
                         SectionEmptyStateCard(
                             title = "No Items in ${selectedSmartFilter.label}",
                             message = "Try selecting another Smart Collection or scanning more photos.",
@@ -648,37 +667,37 @@ fun DuplicatesScreen(
                         )
                     }
                 } else {
-                    item {
-                        val rows = remember(displayedSmartPhotos) { displayedSmartPhotos.chunked(3) }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rows.forEach { rowPhotos ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    items(
+                        items = lazySmartPhotoRows,
+                        key = { row -> "smart_col_row_${row.first().stableIdentityKey}" },
+                        contentType = { "smart_col_grid_row" }
+                    ) { rowPhotos ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowPhotos.forEach { photo ->
+                                RoboMediaCard(
+                                    onClick = { onInspectPhotoDetail(photo) },
+                                    isBestShot = photo.isBestShotInCluster,
+                                    isSelected = photo.triageStatusEnum == TriageStatus.KEEP,
+                                    cornerRadius = 12.dp,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(118.dp)
+                                        .testTag("smart_collection_photo_${photo.id}")
                                 ) {
-                                    rowPhotos.forEach { photo ->
-                                        RoboMediaCard(
-                                            onClick = { onInspectPhotoDetail(photo) },
-                                            isBestShot = photo.isBestShotInCluster,
-                                            isSelected = photo.triageStatusEnum == TriageStatus.KEEP,
-                                            cornerRadius = 12.dp,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(118.dp)
-                                                .testTag("smart_collection_photo_${photo.id}")
-                                        ) {
-                                            PhotoThumbnailView(
-                                                photo = photo,
-                                                showBadges = true,
-                                                cornerRadius = 12.dp,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        }
-                                    }
-                                    repeat(3 - rowPhotos.size) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
+                                    PhotoThumbnailView(
+                                        photo = photo,
+                                        showBadges = true,
+                                        cornerRadius = 12.dp,
+                                        sizeTier = ThumbnailSizeTier.GRID,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                                 }
+                            }
+                            repeat(3 - rowPhotos.size) {
+                                Spacer(Modifier.weight(1f))
                             }
                         }
                     }
@@ -928,6 +947,7 @@ private fun ClusterInteractiveComparisonCard(
                                         photo = member,
                                         showBadges = false,
                                         cornerRadius = 12.dp,
+                                        sizeTier = ThumbnailSizeTier.GRID,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -1102,6 +1122,7 @@ private fun ScreenshotCleanupCollectionCard(
                         photo = shot,
                         showBadges = true,
                         cornerRadius = 10.dp,
+                        sizeTier = ThumbnailSizeTier.GRID,
                         modifier = Modifier
                             .size(96.dp)
                             .clickable { onInspectPhotoDetail(shot) }

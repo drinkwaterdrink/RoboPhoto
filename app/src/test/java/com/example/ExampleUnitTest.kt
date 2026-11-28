@@ -495,4 +495,111 @@ class ExampleUnitTest {
         assertTrue(com.example.ui.theme.RoboMotion.CLUSTER_COLLAPSE_MS in 350..650)
         assertTrue(com.example.ui.theme.RoboMotion.BEST_SHOT_BADGE_MS in 250..350)
     }
+
+    @Test
+    fun performancePassThumbnailTiersAndFrameJankMetrics_behaveDeterministically() {
+        assertEquals(112, com.example.ui.components.ThumbnailSizeTier.MICRO.maxDimensionPx)
+        assertEquals(144, com.example.ui.components.ThumbnailSizeTier.STORYBOARD.maxDimensionPx)
+        assertEquals(288, com.example.ui.components.ThumbnailSizeTier.GRID.maxDimensionPx)
+        assertEquals(720, com.example.ui.components.ThumbnailSizeTier.DETAIL.maxDimensionPx)
+
+        com.example.ui.components.RoboPerformanceMonitor.setUiState(
+            com.example.ui.components.RoboPerformanceMonitor.UiPerfState.HOME_SCROLL
+        )
+        assertEquals(
+            "HomeScroll",
+            com.example.ui.components.RoboPerformanceMonitor.currentUiState.label
+        )
+        com.example.ui.components.RoboPerformanceMonitor.recordFrameDurationMs(12.0)
+        com.example.ui.components.RoboPerformanceMonitor.recordFrameDurationMs(22.5)
+        assertTrue(com.example.ui.components.RoboPerformanceMonitor.recentJankPercentage() > 0f)
+        com.example.ui.components.RoboPerformanceMonitor.setUiState(
+            com.example.ui.components.RoboPerformanceMonitor.UiPerfState.IDLE
+        )
+    }
+
+    @Test
+    fun nanoGptEmbeddingCapabilitiesAndDualIndexEngine_enforceConservativeDiscoveryAndCompactSemanticVectors() {
+        val backend = com.example.domain.ai.NanoGptMultimodalEmbeddingBackend(
+            okHttpClient = okhttp3.OkHttpClient(),
+            encryptedCache = null
+        )
+
+        // Verify URL resolution for GET /embedding-models and POST /embeddings
+        assertEquals(
+            "https://api.nano-gpt.com/api/v1/embedding-models",
+            backend.resolveEmbeddingModelsUrl("https://api.nano-gpt.com/api/v1/chat/completions")
+        )
+        assertEquals(
+            "https://api.nano-gpt.com/api/v1/embeddings",
+            backend.resolveEmbeddingsPostUrl("https://api.nano-gpt.com/api/v1/chat/completions")
+        )
+
+        // Verify joint text-image space verification rules
+        val vec768A = FloatArray(768) { 0.1f }
+        val vec768B = FloatArray(768) { 0.2f }
+        val vec1024 = FloatArray(1024) { 0.1f }
+        assertTrue(
+            backend.verifySharedTextImageSpace(
+                textVector = vec768A,
+                imageVector = vec768B,
+                textModelId = "jina-clip-v1",
+                imageModelId = "jina-clip-v1",
+                expectedDimensions = 768
+            )
+        )
+        assertFalse(
+            backend.verifySharedTextImageSpace(
+                textVector = vec768A,
+                imageVector = vec1024,
+                textModelId = "jina-clip-v1",
+                imageModelId = "jina-clip-v1",
+                expectedDimensions = 768
+            )
+        )
+        assertFalse(
+            backend.verifySharedTextImageSpace(
+                textVector = vec768A,
+                imageVector = vec768B,
+                textModelId = "jina-clip-v1",
+                imageModelId = "other-model",
+                expectedDimensions = 768
+            )
+        )
+
+        // Verify Dual-Index compact normalized semantic text and visual vector
+        val plantPhoto = PhotoEntity(
+            id = 501L,
+            uriString = "content://media/external/images/media/501",
+            title = "grow_canopy.jpg",
+            folderName = "Camera",
+            dateTakenEpochMs = 1_715_000_000_000L,
+            fileSizeBytes = 2_400_000L,
+            width = 3000,
+            height = 4000,
+            dHash = "8f8f0f0f8f8f0f0f",
+            pHash = "9a9a1b1b9a9a1b1b",
+            sharpnessScore = 88,
+            laplacianVariance = 380f,
+            exposureScore = 84,
+            framingScore = 90,
+            overallQualityScore = 88,
+            category = PhotoCategory.PLANT.name,
+            semanticTags = "indoor grow room, cannabis plant, flowering buds, LED lighting, plant canopy, cultivation",
+            aiDescription = "Indoor grow room with cannabis plant and flowering buds under LED lighting canopy."
+        )
+
+        val compactText = com.example.domain.ai.DualVectorIndexEngine.buildCompactNormalizedSemanticText(plantPhoto)
+        assertTrue(compactText.contains("category: PLANT"))
+        assertTrue(compactText.contains("scene: indoor grow room"))
+        assertTrue(compactText.contains("subjects:"))
+        assertTrue(compactText.contains("context:"))
+        assertTrue(compactText.contains("visual:"))
+        assertTrue(compactText.length <= 320)
+
+        val visualVector = com.example.domain.ai.DualVectorIndexEngine.computeLocalVisualVector(plantPhoto)
+        assertEquals(64, visualVector.size)
+        val selfSim = com.example.domain.ai.DualVectorIndexEngine.cosineSimilarity(visualVector, visualVector)
+        assertTrue(selfSim > 0.99f)
+    }
 }

@@ -141,7 +141,7 @@ object RoboMotion {
     const val PRESS_SCALE = 0.98f
     const val MAX_SWIPE_ROTATION_DEG = 7.0f
     const val SWIPE_MAX_ROTATION_DEG = 7.0f
-    const val SWIPE_COMMIT_DISTANCE_FRACTION = 0.24f
+    const val SWIPE_COMMIT_DISTANCE_FRACTION = 0.28f
     const val SWIPE_COMMIT_VELOCITY_PX_PER_SEC = 1050f
 
     val SwipeRecenterSpring = spring<Float>(

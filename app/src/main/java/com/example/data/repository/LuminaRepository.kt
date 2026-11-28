@@ -375,6 +375,7 @@ class LuminaRepository(
         )
         dao.updatePhoto(updated)
         dao.insertAiAuditLog(result.auditLog)
+        runCatching { aiAdapterLayer.computeOrFetchDualIndexVectors(updated) }
         return updated
     }
 
@@ -406,6 +407,7 @@ class LuminaRepository(
             )
             dao.updatePhoto(updated)
             dao.insertAiAuditLog(result.auditLog)
+            runCatching { aiAdapterLayer.computeOrFetchDualIndexVectors(updated) }
             count++
         }
         return count
@@ -450,6 +452,28 @@ class LuminaRepository(
         config: AiAdapterConfig,
         catalogOverride: com.example.domain.ai.EndpointModelCatalogResult? = null
     ) = aiAdapterLayer.testConnection(config, catalogOverride)
+
+    suspend fun fetchNanoGptEmbeddingModels(
+        rawEndpoint: String = "",
+        apiKeyOverride: String = "",
+        forceRefresh: Boolean = false
+    ) = aiAdapterLayer.fetchNanoGptEmbeddingModels(
+        rawEndpoint = rawEndpoint,
+        apiKeyOverride = apiKeyOverride,
+        forceRefresh = forceRefresh
+    )
+
+    suspend fun testNanoGptEmbeddingModel(
+        model: com.example.domain.ai.DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ) = aiAdapterLayer.testNanoGptEmbeddingModel(
+        model = model,
+        modelIdOverride = modelIdOverride,
+        rawEndpoint = rawEndpoint,
+        apiKeyOverride = apiKeyOverride
+    )
 
     suspend fun clearEncryptedAnalysisCache() {
         encryptedCache.clearAnalysisCacheKeepKeys()

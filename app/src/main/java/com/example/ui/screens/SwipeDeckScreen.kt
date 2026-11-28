@@ -99,7 +99,9 @@ import com.example.domain.ai.AiWorkflowsAndUsageEngine
 import com.example.ui.components.FullscreenZoomablePhotoDialog
 import com.example.ui.components.IntegratedVideoPlayer
 import com.example.ui.components.PhotoThumbnailView
+import com.example.ui.components.RoboPerformanceMonitor
 import com.example.ui.components.SectionEmptyStateCard
+import com.example.ui.components.ThumbnailSizeTier
 import com.example.ui.theme.CardBorderSlate
 import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.DestructiveRed
@@ -628,6 +630,7 @@ fun SwipeDeckScreen(
                                 showBadges = false,
                                 contentScale = ContentScale.Crop,
                                 cornerRadius = RoboRadius.Large,
+                                sizeTier = ThumbnailSizeTier.DETAIL,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -698,6 +701,7 @@ fun SwipeDeckScreen(
                                     },
                                     onHorizontalDrag = { change, dragAmount ->
                                         change.consume()
+                                        RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.REVIEW_SWIPE)
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
                                         val nextVal = offsetXAnim.value + dragAmount
                                         val wasPast = abs(offsetXAnim.value) >= commitThresholdPx
@@ -740,6 +744,7 @@ fun SwipeDeckScreen(
                                         showBadges = false,
                                         contentScale = ContentScale.Fit,
                                         cornerRadius = 0.dp,
+                                        sizeTier = ThumbnailSizeTier.DETAIL,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -975,6 +980,7 @@ fun SwipeDeckScreen(
                                                             photo = sibling,
                                                             showBadges = false,
                                                             cornerRadius = 8.dp,
+                                                            sizeTier = ThumbnailSizeTier.MICRO,
                                                             modifier = Modifier.fillMaxSize()
                                                         )
                                                         if (isBest) {
@@ -1139,6 +1145,7 @@ fun SwipeDeckScreen(
                                     photo = itemPhoto,
                                     showBadges = false,
                                     cornerRadius = 10.dp,
+                                    sizeTier = ThumbnailSizeTier.MICRO,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }

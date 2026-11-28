@@ -55,18 +55,34 @@ enum class PhotoCategory(val label: String, val spineHex: Long) {
     }
 }
 
+enum class OcrStatus(val label: String) {
+    NOT_NEEDED("Not Needed"),
+    PENDING("Pending OCR"),
+    SUCCESS("OCR Verified (Text Found)"),
+    NO_TEXT_FOUND("OCR Verified (No Text)"),
+    FAILED("OCR Failed");
+
+    val displayName: String
+        get() = label
+
+    val isVerifiedExecution: Boolean
+        get() = this == SUCCESS || this == NO_TEXT_FOUND
+}
+
 enum class ScreenshotSubType(val label: String, val isImportantDefault: Boolean) {
-    NONE("Not a Screenshot", false),
-    OLD_UI_CAPTURE("Temporary Screenshot", false),
+    NONE("Unknown", false),
+    OLD_UI_CAPTURE("Temporary", false),
     SOCIAL_FEED("Social Feed Capture", false),
-    MEME_REPOST("Saved Meme / Image", false),
-    TEMPORARY_OTP("Expired Verification Code", false),
-    RECEIPT_INVOICE("Receipt / Order Invoice", true),
-    CONFIRMATION_NUMBER("Booking / Confirmation Code", true),
-    IMPORTANT_CONVERSATION("Important Conversation", true),
-    ADDRESS_MAP("Saved Address / Directions", true),
-    PASSWORD_WIFI("Credentials / Recovery Key", true),
-    SERIAL_MODEL_TAG("Serial / Hardware Label", true);
+    MEME_REPOST("Meme / Social", false),
+    TEMPORARY_OTP("OTP / Verification", false),
+    PRODUCT_SHOPPING("Product", false),
+    RECEIPT_INVOICE("Receipt / Invoice", true),
+    CONFIRMATION_NUMBER("Order Confirmation", true),
+    IMPORTANT_CONVERSATION("Conversation", true),
+    ADDRESS_MAP("Map / Address", true),
+    PASSWORD_WIFI("Credential / WiFi", true),
+    SERIAL_MODEL_TAG("Serial / Hardware Label", true),
+    REFERENCE_DOCUMENT("Reference", true);
 
     val displayName: String
         get() = label
@@ -91,12 +107,28 @@ enum class ScreenshotSubType(val label: String, val isImportantDefault: Boolean)
                 return exact to null
             }
             return when (normalized) {
-                "MEME_SOCIAL" ->
-                    MEME_REPOST to "Mapped legacy AI screenshotSubType 'MEME_SOCIAL' -> MEME_REPOST"
-                "ADDRESS", "MAP", "DIRECTIONS" ->
+                "MEME_SOCIAL", "MEME", "SOCIAL" ->
+                    MEME_REPOST to "Mapped legacy AI screenshotSubType '$normalized' -> MEME_REPOST"
+                "TEMPORARY", "TEMP" ->
+                    OLD_UI_CAPTURE to "Mapped AI screenshotSubType '$normalized' -> OLD_UI_CAPTURE"
+                "ORDER_CONFIRMATION", "CONFIRMATION", "BOOKING" ->
+                    CONFIRMATION_NUMBER to "Mapped AI screenshotSubType '$normalized' -> CONFIRMATION_NUMBER"
+                "CONVERSATION", "CHAT", "MESSAGE" ->
+                    IMPORTANT_CONVERSATION to "Mapped AI screenshotSubType '$normalized' -> IMPORTANT_CONVERSATION"
+                "ADDRESS", "MAP", "DIRECTIONS", "MAP_ADDRESS" ->
                     ADDRESS_MAP to "Mapped AI screenshotSubType '$normalized' -> ADDRESS_MAP"
-                "SERIAL", "SERIAL_NUMBER" ->
+                "OTP", "OTP_VERIFICATION", "VERIFICATION_CODE" ->
+                    TEMPORARY_OTP to "Mapped AI screenshotSubType '$normalized' -> TEMPORARY_OTP"
+                "CREDENTIAL_WIFI", "CREDENTIALS", "WIFI", "PASSWORD" ->
+                    PASSWORD_WIFI to "Mapped AI screenshotSubType '$normalized' -> PASSWORD_WIFI"
+                "SERIAL", "SERIAL_NUMBER", "SERIAL_HARDWARE_LABEL", "HARDWARE_LABEL" ->
                     SERIAL_MODEL_TAG to "Mapped AI screenshotSubType '$normalized' -> SERIAL_MODEL_TAG"
+                "PRODUCT", "SHOPPING" ->
+                    PRODUCT_SHOPPING to "Mapped AI screenshotSubType '$normalized' -> PRODUCT_SHOPPING"
+                "REFERENCE", "DOCUMENT", "NOTES", "ARTICLE" ->
+                    REFERENCE_DOCUMENT to "Mapped AI screenshotSubType '$normalized' -> REFERENCE_DOCUMENT"
+                "UNKNOWN" ->
+                    NONE to "Mapped AI screenshotSubType 'UNKNOWN' -> NONE"
                 else ->
                     NONE to "Unrecognized AI screenshotSubType '$normalized' -> mapped to NONE"
             }
@@ -195,8 +227,35 @@ data class PhotoEntity(
     val clusterType: String = "",
     val clusterConfidence: Float = 0f,
     val clusterReason: String = "",
-    val clusterGenerationVersion: Int = 2
+    val clusterGenerationVersion: Int = 2,
+    val ocrAnalyzedAt: Long = 0L,
+    val ocrEngineVersion: String = "",
+    val ocrStatus: String = OcrStatus.NOT_NEEDED.name
 ) {
+    val ocrStatusEnum: OcrStatus
+        get() = runCatching { OcrStatus.valueOf(ocrStatus) }.getOrDefault(OcrStatus.NOT_NEEDED)
+
+    /**
+     * True ONLY when on-device OCR has genuinely executed and completed (`SUCCESS` or `NO_TEXT_FOUND`).
+     * Prevents ever claiming "OCR verified" when OCR has not run or failed.
+     */
+    val isOcrVerified: Boolean
+        get() = ocrStatusEnum.isVerifiedExecution && ocrAnalyzedAt > 0L
+
+    val isScreenshot: Boolean
+        get() = categoryEnum == PhotoCategory.SCREENSHOT ||
+            folderName.contains("Screenshot", ignoreCase = true) ||
+            title.contains("Screenshot", ignoreCase = true) ||
+            title.contains("Screencap", ignoreCase = true)
+
+    val isProtectedImportantScreenshot: Boolean
+        get() = sentimentalProtected ||
+            screenshotSubTypeEnum.isImportantDefault ||
+            categoryEnum == PhotoCategory.RECEIPT ||
+            categoryEnum == PhotoCategory.DOCUMENT ||
+            triageStatusEnum == TriageStatus.KEEP ||
+            triageStatusEnum == TriageStatus.FAVORITE_ARCHIVE
+
     val clusterTypeEnum: MediaClusterType?
         get() = if (clusterType.isBlank()) {
             null

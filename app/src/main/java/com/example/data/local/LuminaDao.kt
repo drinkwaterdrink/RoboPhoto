@@ -96,4 +96,45 @@ interface LuminaDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertPairExclusions(exclusions: List<DuplicatePairExclusionEntity>)
+
+    // Local OCR Persistence Queries
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE mediaType = 'IMAGE'
+          AND (ocrStatus = 'PENDING' OR (ocrStatus = 'NOT_NEEDED' AND category IN ('SCREENSHOT', 'RECEIPT', 'DOCUMENT')))
+        ORDER BY COALESCE(capturedAtEpochMs, dateTakenEpochMs, dateModifiedEpochMs, importedAtEpochMs) DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getPendingOcrCandidates(limit: Int = 40): List<PhotoEntity>
+
+    @Query(
+        """
+        UPDATE photos
+        SET ocrText = :ocrText,
+            ocrAnalyzedAt = :ocrAnalyzedAt,
+            ocrEngineVersion = :ocrEngineVersion,
+            ocrStatus = :ocrStatus,
+            category = :category,
+            screenshotSubType = :screenshotSubType,
+            junkConfidence = :junkConfidence,
+            junkReason = :junkReason,
+            sentimentalProtected = :sentimentalProtected
+        WHERE id = :photoId AND uriString = :expectedUri
+        """
+    )
+    suspend fun updateOcrResultVerified(
+        photoId: Long,
+        expectedUri: String,
+        ocrText: String,
+        ocrAnalyzedAt: Long,
+        ocrEngineVersion: String,
+        ocrStatus: String,
+        category: String,
+        screenshotSubType: String,
+        junkConfidence: Float,
+        junkReason: String,
+        sentimentalProtected: Boolean
+    ): Int
 }

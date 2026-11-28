@@ -142,7 +142,11 @@ object VideoSignatureAnalyzer {
         val targetW = (w * scale).roundToInt().coerceAtLeast(24)
         val targetH = (h * scale).roundToInt().coerceAtLeast(24)
         return runCatching {
-            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            if (scaled !== bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            scaled
         }.getOrDefault(bitmap)
     }
 

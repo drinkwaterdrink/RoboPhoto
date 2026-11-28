@@ -138,80 +138,101 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Thread-safe LRU cache keyed strictly by `PhotoEntity.stableIdentityKey`
- * (`"${id}_${uriString}_${fileSizeBytes}_${dateTakenEpochMs}"`).
- * Prevents any cross-item thumbnail collisions across lists, clusters, or swipe decks.
- */
-object MediaThumbnailIdentityCache {
-    private val cache = object : LruCache<String, Bitmap>(96) {}
-
-    @Synchronized
-    fun get(identityKey: String): Bitmap? = cache.get(identityKey)
-
-    @Synchronized
-    fun put(identityKey: String, bitmap: Bitmap) {
-        cache.put(identityKey, bitmap)
-    }
-
-    @Synchronized
-    fun evict(identityKey: String) {
-        cache.remove(identityKey)
-    }
-}
-
-/**
- * Extracts or decodes an exact thumbnail for [photo] and stores it in [MediaThumbnailIdentityCache]
+ * Extracts or decodes a downscaled thumbnail for [photo] at the requested [sizeTier]
+ * and stores video posters / fallback decodes in the byte-budgeted [MediaThumbnailIdentityCache]
  * under [PhotoEntity.stableIdentityKey].
+ *
+ * Performance Pass Sections 1, 2 & 3:
+ * - Never caches full-resolution video frames.
+ * - Uses [MediaMetadataRetriever.getScaledFrameAtTime] on API 27+ and immediately downscales any fallback frame.
+ * - Respects [ThumbnailSizeTier] (MICRO 112px, STORYBOARD 144px, GRID 288px, DETAIL 720px).
  */
-suspend fun loadVerifiedThumbnailBitmap(context: Context, photo: PhotoEntity, targetPx: Int = 420): Bitmap? {
+suspend fun loadVerifiedThumbnailBitmap(
+    context: Context,
+    photo: PhotoEntity,
+    targetPx: Int = ThumbnailSizeTier.GRID.maxDimensionPx,
+    sizeTier: ThumbnailSizeTier = when {
+        targetPx <= ThumbnailSizeTier.MICRO.maxDimensionPx -> ThumbnailSizeTier.MICRO
+        targetPx <= ThumbnailSizeTier.STORYBOARD.maxDimensionPx -> ThumbnailSizeTier.STORYBOARD
+        targetPx <= ThumbnailSizeTier.GRID.maxDimensionPx -> ThumbnailSizeTier.GRID
+        else -> ThumbnailSizeTier.DETAIL
+    }
+): Bitmap? {
     val cacheKey = photo.stableIdentityKey
-    MediaThumbnailIdentityCache.get(cacheKey)?.let { return it }
+    val boundPx = sizeTier.maxDimensionPx
+    MediaThumbnailIdentityCache.get(cacheKey, sizeTier)?.let { return it }
 
     return withContext(Dispatchers.IO) {
-        MediaThumbnailIdentityCache.get(cacheKey)?.let { return@withContext it }
+        MediaThumbnailIdentityCache.get(cacheKey, sizeTier)?.let { return@withContext it }
 
         val uri = runCatching { Uri.parse(photo.uriString) }.getOrNull() ?: return@withContext null
         var loaded: Bitmap? = null
 
         if (photo.isVideo) {
-            // 1. Primary: FileDescriptor-backed MediaMetadataRetriever for exact per-video frame accuracy
-            val retriever = MediaMetadataRetriever()
-            try {
-                var dsSet = false
+            // 1. Fast path on Android 10+: ContentResolver.loadThumbnail if available for content:// URIs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == "content") {
                 runCatching {
-                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                        retriever.setDataSource(pfd.fileDescriptor)
-                        dsSet = true
-                    }
+                    loaded = context.contentResolver.loadThumbnail(uri, Size(boundPx, boundPx), null)
                 }
-                if (!dsSet) {
-                    retriever.setDataSource(context, uri)
-                }
-                val seekUs = if (photo.durationMs > 2000L) {
-                    minOf(1_500_000L, photo.durationMs * 250L)
-                } else {
-                    300_000L
-                }
-                loaded = retriever.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.frameAtTime
-            } catch (_: Exception) {
-                // Fallback below
-            } finally {
-                runCatching { retriever.release() }
             }
 
-            // 2. Fallback: ContentResolver.loadThumbnail
-            if (loaded == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                runCatching {
-                    loaded = context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
+            // 2. FileDescriptor-backed MediaMetadataRetriever using getScaledFrameAtTime (never full-res)
+            if (loaded == null) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    var dsSet = false
+                    runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            retriever.setDataSource(pfd.fileDescriptor)
+                            dsSet = true
+                        }
+                    }
+                    if (!dsSet) {
+                        retriever.setDataSource(context, uri)
+                    }
+                    val seekUs = if (photo.durationMs > 2000L) {
+                        minOf(1_500_000L, photo.durationMs * 250L)
+                    } else {
+                        300_000L
+                    }
+                    loaded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            seekUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            boundPx,
+                            boundPx
+                        ) ?: retriever.getScaledFrameAtTime(
+                            0L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            boundPx,
+                            boundPx
+                        )
+                    } else {
+                        null
+                    }
+                    if (loaded == null) {
+                        val rawFrame = retriever.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: retriever.frameAtTime
+                        if (rawFrame != null) {
+                            val scaled = downscaleBitmapToMaxDimension(rawFrame, boundPx)
+                            if (scaled !== rawFrame && !rawFrame.isRecycled) {
+                                rawFrame.recycle()
+                            }
+                            loaded = scaled
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Fallback handled gracefully
+                } finally {
+                    runCatching { retriever.release() }
                 }
             }
         } else {
-            // Still Image: ContentResolver.loadThumbnail on Android 10+ or sampled stream decode
+            // Still Image fallback decoder (only invoked if Coil fails or explicit verification requested)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == "content") {
                 runCatching {
-                    loaded = context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
+                    loaded = context.contentResolver.loadThumbnail(uri, Size(boundPx, boundPx), null)
                 }
             }
             if (loaded == null) {
@@ -221,12 +242,12 @@ suspend fun loadVerifiedThumbnailBitmap(context: Context, photo: PhotoEntity, ta
                         BitmapFactory.decodeStream(stream, null, bounds)
                     }
                     var sample = 1
-                    while ((bounds.outWidth / sample) > targetPx * 2 && (bounds.outHeight / sample) > targetPx * 2) {
+                    while ((bounds.outWidth / sample) > boundPx * 2 && (bounds.outHeight / sample) > boundPx * 2) {
                         sample *= 2
                     }
                     val opts = BitmapFactory.Options().apply {
                         inSampleSize = sample.coerceAtLeast(1)
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inPreferredConfig = Bitmap.Config.RGB_565
                     }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         loaded = BitmapFactory.decodeStream(stream, null, opts)
@@ -235,28 +256,47 @@ suspend fun loadVerifiedThumbnailBitmap(context: Context, photo: PhotoEntity, ta
             }
         }
 
-        if (loaded != null) {
-            MediaThumbnailIdentityCache.put(cacheKey, loaded!!)
+        loaded?.let { bmp ->
+            MediaThumbnailIdentityCache.put(cacheKey, bmp, sizeTier)
         }
-        loaded
     }
 }
 
 /**
- * Preloads the next 2–3 media items into both [MediaThumbnailIdentityCache] and Coil's memory cache
- * so swipe transitions and cluster comparisons feel instantaneous.
+ * Preloads the next 2–3 media items using the single application-scoped [SharedCoilImageLoader]
+ * (for still photos) or [MediaThumbnailIdentityCache] (for video poster frames).
+ *
+ * Performance Pass Section 3:
+ * - Never instantiates a new `ImageLoader(context)` per call.
+ * - Never stores still photos in two separate memory caches.
  */
-suspend fun preloadUpcomingMediaItems(context: Context, upcoming: List<PhotoEntity>) {
+suspend fun preloadUpcomingMediaItems(
+    context: Context,
+    upcoming: List<PhotoEntity>,
+    sizeTier: ThumbnailSizeTier = ThumbnailSizeTier.DETAIL
+) {
     withContext(Dispatchers.IO) {
-        val loader = ImageLoader(context)
+        val loader = SharedCoilImageLoader.get(context)
+        val targetPx = sizeTier.maxDimensionPx
         for (item in upcoming.take(3)) {
             runCatching {
-                loadVerifiedThumbnailBitmap(context, item, targetPx = 640)
-                if (!item.isVideo) {
+                if (item.isVideo) {
+                    loadVerifiedThumbnailBitmap(
+                        context = context,
+                        photo = item,
+                        targetPx = targetPx,
+                        sizeTier = sizeTier
+                    )
+                } else {
+                    val cacheKey = "${item.stableIdentityKey}|${sizeTier.name}"
                     val req = ImageRequest.Builder(context)
                         .data(Uri.parse(item.uriString))
-                        .memoryCacheKey(item.stableIdentityKey)
+                        .size(targetPx, targetPx)
+                        .memoryCacheKey(cacheKey)
                         .diskCacheKey(item.stableIdentityKey)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .allowRgb565(sizeTier != ThumbnailSizeTier.DETAIL)
                         .build()
                     loader.enqueue(req)
                 }
@@ -502,6 +542,7 @@ fun RoboMediaCard(
         Column {
             PhotoThumbnailView(
                 photo = photo,
+                sizeTier = ThumbnailSizeTier.GRID,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(110.dp)
@@ -538,36 +579,57 @@ fun PhotoThumbnailView(
     modifier: Modifier = Modifier,
     showBadges: Boolean = true,
     contentScale: ContentScale = ContentScale.Crop,
-    cornerRadius: Dp = 12.dp
+    cornerRadius: Dp = 12.dp,
+    sizeTier: ThumbnailSizeTier = ThumbnailSizeTier.GRID
 ) {
     val identityKey = photo.stableIdentityKey
+    val tierCacheKey = "${identityKey}|${sizeTier.name}"
 
     key(identityKey) {
         val context = LocalContext.current
-        val immediateCached = remember(identityKey) { MediaThumbnailIdentityCache.get(identityKey) }
+        val sharedImageLoader = remember(context) { SharedCoilImageLoader.get(context) }
+        val immediateCached = remember(identityKey, sizeTier) {
+            MediaThumbnailIdentityCache.get(identityKey, sizeTier)
+                ?: MediaThumbnailIdentityCache.peekSmallerPreview(identityKey, sizeTier)
+        }
         var asyncImageFailed by remember(identityKey) { mutableStateOf(false) }
-        var imageLoaded by remember(identityKey) { mutableStateOf(immediateCached != null) }
+        var imageLoaded by remember(identityKey, sizeTier) { mutableStateOf(immediateCached != null) }
 
         val verifiedBitmap by produceState<Bitmap?>(
             initialValue = immediateCached,
-            key1 = identityKey
+            key1 = identityKey,
+            key2 = sizeTier,
+            key3 = asyncImageFailed
         ) {
-            if (value == null && (photo.isVideo || asyncImageFailed)) {
-                val loaded = loadVerifiedThumbnailBitmap(context, photo, targetPx = 720)
-                value = loaded
-                if (loaded != null) {
+            if (photo.isVideo || asyncImageFailed) {
+                val exactCached = MediaThumbnailIdentityCache.get(identityKey, sizeTier)
+                if (exactCached != null) {
+                    value = exactCached
                     imageLoaded = true
+                } else {
+                    val loaded = loadVerifiedThumbnailBitmap(
+                        context = context,
+                        photo = photo,
+                        targetPx = sizeTier.maxDimensionPx,
+                        sizeTier = sizeTier
+                    )
+                    if (loaded != null) {
+                        value = loaded
+                        imageLoaded = true
+                    }
                 }
             }
         }
 
-        val imageRequest = remember(identityKey) {
+        val imageRequest = remember(identityKey, sizeTier) {
             ImageRequest.Builder(context)
                 .data(Uri.parse(photo.uriString))
-                .memoryCacheKey(identityKey)
+                .size(sizeTier.maxDimensionPx, sizeTier.maxDimensionPx)
+                .memoryCacheKey(tierCacheKey)
                 .diskCacheKey(identityKey)
                 .memoryCachePolicy(CachePolicy.ENABLED)
                 .diskCachePolicy(CachePolicy.ENABLED)
+                .allowRgb565(sizeTier != ThumbnailSizeTier.DETAIL)
                 .crossfade(RoboMotion.THUMBNAIL_FADE_MS)
                 .build()
         }
@@ -606,7 +668,7 @@ fun PhotoThumbnailView(
                 }
             } else {
                 if (!asyncImageFailed) {
-                    if (immediateCached != null) {
+                    if (immediateCached != null && !imageLoaded) {
                         Image(
                             bitmap = immediateCached.asImageBitmap(),
                             contentDescription = photo.title,
@@ -616,6 +678,7 @@ fun PhotoThumbnailView(
                     }
                     AsyncImage(
                         model = imageRequest,
+                        imageLoader = sharedImageLoader,
                         contentDescription = photo.title,
                         contentScale = contentScale,
                         onSuccess = { imageLoaded = true },
@@ -991,6 +1054,7 @@ fun FullscreenZoomablePhotoDialog(
                             showBadges = false,
                             contentScale = ContentScale.Fit,
                             cornerRadius = 0.dp,
+                            sizeTier = ThumbnailSizeTier.DETAIL,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1118,6 +1182,7 @@ fun FullscreenZoomablePhotoDialog(
                         showBadges = false,
                         contentScale = ContentScale.Fit,
                         cornerRadius = 0.dp,
+                        sizeTier = ThumbnailSizeTier.DETAIL,
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(horizontal = 2.dp)

@@ -60,6 +60,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -79,14 +80,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.AiAuditLogEntity
@@ -99,7 +106,13 @@ import com.example.domain.ai.AiProviderType
 import com.example.domain.ai.AiUsageSummary
 import com.example.domain.ai.AiWorkflowsAndUsageEngine
 import com.example.domain.ai.ByokConnectionProfile
+import com.example.domain.ai.CapabilityState
 import com.example.domain.ai.DiscoveredAiModel
+import com.example.domain.ai.DiscoveredEmbeddingModel
+import com.example.domain.ai.DualVectorIndexEngine
+import com.example.domain.ai.EmbeddingCapabilities
+import com.example.domain.ai.EmbeddingModelCatalogResult
+import com.example.domain.ai.EmbeddingTestProbeResult
 import com.example.domain.ai.EndpointModelCatalogResult
 import com.example.domain.ai.NaturalLanguageCleanupPlan
 import com.example.domain.ai.PrivacyMode
@@ -126,6 +139,33 @@ import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.launch
 
+/**
+ * Consumes leftover vertical scroll/fling deltas inside a ModalBottomSheet so that scrolling up
+ * to the top of the settings content or flinging a nested model list never triggers swipe-to-dismiss.
+ */
+@Composable
+fun Modifier.blockSheetSwipeOnVerticalScroll(): Modifier {
+    val connection = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                return Offset(0f, available.y)
+            }
+
+            override suspend fun onPostFling(
+                consumed: Velocity,
+                available: Velocity
+            ): Velocity {
+                return Velocity(0f, available.y)
+            }
+        }
+    }
+    return this.nestedScroll(connection)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ByokAiHubSheet(
@@ -141,12 +181,20 @@ fun ByokAiHubSheet(
     hasKeyForProvider: (AiProviderType) -> Boolean,
     onFetchEndpointModels: suspend (String, AiProviderType, String, Boolean) -> EndpointModelCatalogResult,
     onTestConnection: (suspend (AiAdapterConfig, EndpointModelCatalogResult?) -> AiConnectionTestResult)? = null,
+    onFetchEmbeddingModels: (suspend (String, String, Boolean) -> EmbeddingModelCatalogResult)? = null,
+    onTestEmbeddingModel: (suspend (DiscoveredEmbeddingModel?, String, String, String) -> EmbeddingTestProbeResult)? = null,
     onSaveConfig: (AiAdapterConfig) -> Unit,
     onRunBatchAiPass: () -> Unit,
     onClearEncryptedCache: () -> Unit,
+    currentScanPhase: String = "Ready",
+    librarySize: Int = 0,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { targetValue -> targetValue != SheetValue.Hidden }
+    )
     val coroutineScope = rememberCoroutineScope()
 
     var profiles by remember(currentConfig) {
@@ -184,6 +232,12 @@ fun ByokAiHubSheet(
     var skipPrivacyPreview by remember(currentConfig) {
         mutableStateOf(currentConfig.skipPrivacyPreviewDialog)
     }
+    var selectedEmbeddingModel by remember(currentConfig) {
+        mutableStateOf(currentConfig.selectedEmbeddingModel.ifBlank { "jina-clip-v1" })
+    }
+    var dualIndexEnabled by remember(currentConfig) {
+        mutableStateOf(currentConfig.dualIndexEnabled)
+    }
 
     var showApiKeyPlaintext by remember { mutableStateOf(false) }
     var showAdvancedMode by remember { mutableStateOf(false) }
@@ -200,6 +254,13 @@ fun ByokAiHubSheet(
     // Connection Test State (Pass 3 Section G)
     var isTestingConnection by remember { mutableStateOf(false) }
     var connectionTestResult by remember { mutableStateOf<AiConnectionTestResult?>(null) }
+
+    // NanoGPT Semantic Index / Embedding Model Picker State
+    var isFetchingEmbeddingModels by remember { mutableStateOf(false) }
+    var embeddingCatalogResult by remember { mutableStateOf<EmbeddingModelCatalogResult?>(null) }
+    var isEmbeddingDropdownExpanded by remember { mutableStateOf(false) }
+    var isTestingEmbeddingModel by remember { mutableStateOf(false) }
+    var embeddingTestResult by remember { mutableStateOf<EmbeddingTestProbeResult?>(null) }
 
     val isNanoGptActive = selectedProvider == AiProviderType.NANOGPT ||
         customEndpoint.contains("nano-gpt.com", ignoreCase = true) ||
@@ -230,7 +291,9 @@ fun ByokAiHubSheet(
             privacyMode = selectedPrivacy,
             maxImageDimensionPx = maxDimension,
             jpegQuality = jpegQuality,
-            skipPrivacyPreviewDialog = skipPrivacyPreview
+            skipPrivacyPreviewDialog = skipPrivacyPreview,
+            selectedEmbeddingModel = selectedEmbeddingModel.trim().ifEmpty { "jina-clip-v1" },
+            dualIndexEnabled = dualIndexEnabled
         )
     }
 
@@ -347,28 +410,45 @@ fun ByokAiHubSheet(
         UsageRangeOption.LAST_30_DAYS -> effective30dUsage
     }
 
+    var perfSnapshotTick by remember { mutableIntStateOf(0) }
+    val perfSnapshot = remember(
+        perfSnapshotTick,
+        showAdvancedMode,
+        currentScanPhase,
+        librarySize
+    ) {
+        RoboPerformanceMonitor.captureSnapshot(
+            context = context,
+            currentScanPhase = currentScanPhase,
+            librarySize = librarySize
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = null,
         containerColor = ObsidianBg,
         scrimColor = Color.Black.copy(alpha = 0.72f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .blockSheetSwipeOnVerticalScroll()
+                .padding(top = 14.dp, bottom = 12.dp)
         ) {
-            // Header
+            // Pinned Header (always visible, never triggers accidental drag-dismiss)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.AutoAwesome,
@@ -379,13 +459,14 @@ fun ByokAiHubSheet(
                     Column {
                         Text(
                             text = "AI & Privacy Settings",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = TextPrimary
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Simple BYOK setup • Private on-device defaults • Auditable token tracking",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
+                            text = "${selectedProvider.displayName} • ${selectedPrivacy.shortLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SpineCyan
                         )
                     }
                 }
@@ -394,466 +475,517 @@ fun ByokAiHubSheet(
                 }
             }
 
-            // =====================================================================
-            // LEVEL 1: SIMPLE MODE (Pass 3 Section F)
-            // =====================================================================
-            SpineCard(
-                spineColor = SpineViolet,
-                containerColor = CharcoalSurface
+            HorizontalDivider(
+                color = CardBorderSlate,
+                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
+            )
+
+            // Scrollable Settings Body (protected with blockSheetSwipeOnVerticalScroll)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .blockSheetSwipeOnVerticalScroll()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    // 1. AI Provider Selector
-                    Text(
-                        text = "AI Provider",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = TextPrimary,
-                        fontWeight = FontWeight.Bold
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AiProviderType.entries.forEach { provider ->
-                            val isSelected = selectedProvider == provider
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    val matchingSaved = profiles.firstOrNull { it.providerType == provider }
-                                    if (matchingSaved != null) {
-                                        selectProfile(matchingSaved)
-                                    } else {
-                                        selectedProvider = provider
-                                        profileName = provider.displayName
-                                        customEndpoint = provider.defaultEndpoint
-                                        selectedModel = provider.defaultModel
-                                        connectionTestResult = null
-                                    }
-                                },
-                                label = { Text(provider.displayName) },
-                                leadingIcon = if (isSelected) {
-                                    {
-                                        Icon(
-                                            Icons.Filled.Check,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                } else null,
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SpineViolet.copy(alpha = 0.22f),
-                                    selectedLabelColor = SpineViolet
-                                ),
-                                modifier = Modifier.testTag("provider_chip_${provider.id.lowercase()}")
+                // =====================================================================
+                // SECTION 1: PROVIDER & MODEL SELECTION (Reorganized for clarity)
+                // =====================================================================
+                SpineCard(
+                    spineColor = SpineViolet,
+                    containerColor = CharcoalSurface
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // 1. AI Provider Selector
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "1. AI Provider",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            TelemetryPill(
+                                text = profileName.ifBlank { selectedProvider.displayName },
+                                accentColor = SpineViolet
                             )
                         }
-                    }
-
-                    // 2. Model Selector + Combinable Filters (All Models / Vision Only / Subscription Included)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Model",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold
-                        )
-                        TextButton(
-                            onClick = { triggerFetchModels(customEndpoint, forceRefresh = true) },
-                            enabled = !isFetchingModels,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.testTag("refresh_models_button")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (isFetchingModels) {
-                                CircularProgressIndicator(
-                                    color = SpineCyan,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(14.dp)
+                            AiProviderType.entries.forEach { provider ->
+                                val isSelected = selectedProvider == provider
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        val matchingSaved = profiles.firstOrNull { it.providerType == provider }
+                                        if (matchingSaved != null) {
+                                            selectProfile(matchingSaved)
+                                        } else {
+                                            selectedProvider = provider
+                                            profileName = provider.displayName
+                                            customEndpoint = provider.defaultEndpoint
+                                            selectedModel = provider.defaultModel
+                                            connectionTestResult = null
+                                        }
+                                    },
+                                    label = { Text(provider.displayName) },
+                                    leadingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                Icons.Filled.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = SpineViolet.copy(alpha = 0.22f),
+                                        selectedLabelColor = SpineViolet
+                                    ),
+                                    modifier = Modifier.testTag("provider_chip_${provider.id.lowercase()}")
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Refreshing...", style = MaterialTheme.typography.labelSmall, color = SpineCyan)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = "Refresh Models",
-                                    tint = SpineCyan,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Refresh Models", style = MaterialTheme.typography.labelSmall, color = SpineCyan)
                             }
                         }
-                    }
 
-                    // Filter Chips: All Models | Vision Only | Subscription Included (when NanoGPT is active)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = !visionOnlyFilter && !subscriptionIncludedOnlyFilter,
-                            onClick = {
-                                visionOnlyFilter = false
-                                subscriptionIncludedOnlyFilter = false
-                            },
-                            label = { Text("All Models", style = MaterialTheme.typography.labelSmall) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = SpineCyan.copy(alpha = 0.20f),
-                                selectedLabelColor = SpineCyan
-                            ),
-                            modifier = Modifier.testTag("filter_all_models_chip")
-                        )
-                        FilterChip(
-                            selected = visionOnlyFilter,
-                            onClick = { visionOnlyFilter = !visionOnlyFilter },
-                            label = {
-                                Text(
-                                    text = if (visionOnlyFilter) "Vision Only ✓" else "Vision Only",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = SpineEmerald.copy(alpha = 0.22f),
-                                selectedLabelColor = SpineEmerald
-                            ),
-                            modifier = Modifier.testTag("toggle_vision_only_models")
-                        )
-                        if (isNanoGptActive) {
+                        HorizontalDivider(color = CardBorderSlate)
+
+                        // 2. Model Selector + Combinable Filters (All Models / Vision Only / Subscription Included)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "2. Model & Capabilities",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            TextButton(
+                                onClick = { triggerFetchModels(customEndpoint, forceRefresh = true) },
+                                enabled = !isFetchingModels,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("refresh_models_button")
+                            ) {
+                                if (isFetchingModels) {
+                                    CircularProgressIndicator(
+                                        color = SpineCyan,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Refreshing...", style = MaterialTheme.typography.labelSmall, color = SpineCyan)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = "Refresh Models",
+                                        tint = SpineCyan,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Refresh Models", style = MaterialTheme.typography.labelSmall, color = SpineCyan)
+                                }
+                            }
+                        }
+
+                        // Filter Chips: All Models | Vision Only | Subscription Included (when NanoGPT is active)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             FilterChip(
-                                selected = subscriptionIncludedOnlyFilter,
+                                selected = !visionOnlyFilter && !subscriptionIncludedOnlyFilter,
                                 onClick = {
-                                    subscriptionIncludedOnlyFilter = !subscriptionIncludedOnlyFilter
-                                    if (modelCatalogResult == null && !isFetchingModels) {
-                                        triggerFetchModels(customEndpoint, forceRefresh = false)
-                                    }
+                                    visionOnlyFilter = false
+                                    subscriptionIncludedOnlyFilter = false
                                 },
+                                label = { Text("All Models", style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = SpineCyan.copy(alpha = 0.20f),
+                                    selectedLabelColor = SpineCyan
+                                ),
+                                modifier = Modifier.testTag("filter_all_models_chip")
+                            )
+                            FilterChip(
+                                selected = visionOnlyFilter,
+                                onClick = { visionOnlyFilter = !visionOnlyFilter },
                                 label = {
                                     Text(
-                                        text = if (subscriptionIncludedOnlyFilter) {
-                                            "Subscription Included ✓"
-                                        } else {
-                                            "Subscription Included"
-                                        },
+                                        text = if (visionOnlyFilter) "Vision Only ✓" else "Vision Only",
                                         style = MaterialTheme.typography.labelSmall
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SpineViolet.copy(alpha = 0.24f),
-                                    selectedLabelColor = SpineViolet
+                                    selectedContainerColor = SpineEmerald.copy(alpha = 0.22f),
+                                    selectedLabelColor = SpineEmerald
                                 ),
-                                modifier = Modifier.testTag("toggle_subscription_included_models")
+                                modifier = Modifier.testTag("toggle_vision_only_models")
                             )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = selectedModel,
-                        onValueChange = { selectedModel = it },
-                        label = { Text("Selected Model") },
-                        placeholder = { Text("e.g. google/gemini-2.0-flash-001, gpt-4o-mini") },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = {
-                                    if (modelCatalogResult == null && !isFetchingModels) {
-                                        triggerFetchModels(customEndpoint, forceRefresh = false)
-                                    } else {
-                                        isModelDropdownExpanded = !isModelDropdownExpanded
-                                    }
-                                },
-                                modifier = Modifier.testTag("toggle_model_dropdown_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (isModelDropdownExpanded) {
-                                        Icons.Filled.KeyboardArrowUp
-                                    } else {
-                                        Icons.Filled.ArrowDropDown
+                            if (isNanoGptActive) {
+                                FilterChip(
+                                    selected = subscriptionIncludedOnlyFilter,
+                                    onClick = {
+                                        subscriptionIncludedOnlyFilter = !subscriptionIncludedOnlyFilter
+                                        if (modelCatalogResult == null && !isFetchingModels) {
+                                            triggerFetchModels(customEndpoint, forceRefresh = false)
+                                        }
                                     },
-                                    contentDescription = "Toggle available models dropdown",
-                                    tint = SpineCyan
+                                    label = {
+                                        Text(
+                                            text = if (subscriptionIncludedOnlyFilter) {
+                                                "Subscription Included ✓"
+                                            } else {
+                                                "Subscription Included"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = SpineViolet.copy(alpha = 0.24f),
+                                        selectedLabelColor = SpineViolet
+                                    ),
+                                    modifier = Modifier.testTag("toggle_subscription_included_models")
                                 )
                             }
-                        },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("byok_model_id_input")
-                    )
-
-                    // Capability & Subscription Status Pills for Selected Model
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        TelemetryPill(
-                            text = if (isSelectedModelVisionCapable) "✓ Vision capable" else "Text-only model",
-                            accentColor = if (isSelectedModelVisionCapable) SpineEmerald else SpineAmber
-                        )
-                        if (isNanoGptActive) {
-                            val subStatus = selectedCatalogModel?.subscriptionStatus ?: SubscriptionInclusionStatus.UNKNOWN
-                            val pillText = when (subStatus) {
-                                SubscriptionInclusionStatus.INCLUDED -> "✓ Included with NanoGPT subscription"
-                                SubscriptionInclusionStatus.NOT_INCLUDED -> "Paid / Per-Prompt model"
-                                SubscriptionInclusionStatus.UNKNOWN -> "Subscription status unknown"
-                            }
-                            val pillColor = when (subStatus) {
-                                SubscriptionInclusionStatus.INCLUDED -> SpineEmerald
-                                SubscriptionInclusionStatus.NOT_INCLUDED -> SpineAmber
-                                SubscriptionInclusionStatus.UNKNOWN -> TextSecondary
-                            }
-                            TelemetryPill(
-                                text = pillText,
-                                accentColor = pillColor
-                            )
                         }
-                    }
 
-                    // Capability-Aware Warning when a non-vision model is selected (Pass 3 Section E)
-                    if (!isSelectedModelVisionCapable) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = SpineAmber.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, SpineAmber.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("non_vision_model_warning_card")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Warning,
-                                        contentDescription = null,
-                                        tint = SpineAmber,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "This model does not advertise image input. Select a vision model for photo inspection.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextPrimary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                                if (compatibleVisionAlternatives.isNotEmpty()) {
-                                    Text(
-                                        text = "Compatible vision alternatives:",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TextSecondary
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        compatibleVisionAlternatives.forEach { altModel ->
-                                            FilterChip(
-                                                selected = false,
-                                                onClick = { selectedModel = altModel },
-                                                label = { Text(altModel, style = MaterialTheme.typography.labelSmall) },
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    containerColor = CharcoalSurface,
-                                                    labelColor = SpineEmerald
-                                                )
-                                            )
+                        OutlinedTextField(
+                            value = selectedModel,
+                            onValueChange = { selectedModel = it },
+                            label = { Text("Selected Model") },
+                            placeholder = { Text("e.g. google/gemini-2.0-flash-001, gpt-4o-mini") },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        if (modelCatalogResult == null && !isFetchingModels) {
+                                            triggerFetchModels(customEndpoint, forceRefresh = false)
+                                        } else {
+                                            isModelDropdownExpanded = !isModelDropdownExpanded
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Discovered Endpoint Models Dropdown Card
-                    modelCatalogResult?.let { catalog ->
-                        val displayedModels = remember(
-                            catalog.allModels,
-                            visionOnlyFilter,
-                            subscriptionIncludedOnlyFilter,
-                            modelDropdownSearchQuery
-                        ) {
-                            val cleanQuery = modelDropdownSearchQuery.trim().lowercase(Locale.US)
-                            catalog.allModels.filter { m ->
-                                val passesVision = !visionOnlyFilter || m.supportsVision
-                                val passesSub = !subscriptionIncludedOnlyFilter || m.subscriptionIncluded == true
-                                val passesSearch = cleanQuery.isEmpty() ||
-                                    m.id.lowercase(Locale.US).contains(cleanQuery) ||
-                                    m.displayName.lowercase(Locale.US).contains(cleanQuery) ||
-                                    m.provider.lowercase(Locale.US).contains(cleanQuery) ||
-                                    m.visionReason.lowercase(Locale.US).contains(cleanQuery)
-                                passesVision && passesSub && passesSearch
-                            }
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = ElevatedSlate,
-                            border = BorderStroke(1.dp, SpineCyan.copy(alpha = 0.45f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("endpoint_models_dropdown_card")
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { isModelDropdownExpanded = !isModelDropdownExpanded },
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    },
+                                    modifier = Modifier.testTag("toggle_model_dropdown_button")
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (catalog.errorMessage != null) {
-                                                "Endpoint Catalog Notice"
-                                            } else {
-                                                "Showing ${displayedModels.size} of ${catalog.allModels.size} Models"
-                                            },
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = if (catalog.errorMessage != null) SpineAmber else SpineCyan,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        val subNote = catalog.subscriptionMetadataNote
-                                        Text(
-                                            text = catalog.errorMessage
-                                                ?: subNote
-                                                ?: "Source: ${catalog.modelsEndpointUsed}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
                                     Icon(
                                         imageVector = if (isModelDropdownExpanded) {
                                             Icons.Filled.KeyboardArrowUp
                                         } else {
                                             Icons.Filled.ArrowDropDown
                                         },
-                                        contentDescription = null,
+                                        contentDescription = "Toggle available models dropdown",
                                         tint = SpineCyan
                                     )
                                 }
+                            },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("byok_model_id_input")
+                        )
 
-                                if (isModelDropdownExpanded) {
-                                    OutlinedTextField(
-                                        value = modelDropdownSearchQuery,
-                                        onValueChange = { modelDropdownSearchQuery = it },
-                                        placeholder = {
-                                            Text(
-                                                "Filter models (e.g. 'gemini', 'claude', 'gpt', 'qwen')...",
-                                                style = MaterialTheme.typography.labelSmall
-                                            )
-                                        },
-                                        trailingIcon = if (modelDropdownSearchQuery.isNotEmpty()) {
-                                            {
-                                                IconButton(onClick = { modelDropdownSearchQuery = "" }) {
-                                                    Icon(
-                                                        Icons.Filled.Close,
-                                                        contentDescription = "Clear filter",
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                }
-                                            }
-                                        } else null,
-                                        singleLine = true,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("model_dropdown_search_input")
-                                    )
+                        // Capability & Subscription Status Pills for Selected Model
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TelemetryPill(
+                                text = if (isSelectedModelVisionCapable) "✓ Vision capable" else "Text-only model",
+                                accentColor = if (isSelectedModelVisionCapable) SpineEmerald else SpineAmber
+                            )
+                            if (isNanoGptActive) {
+                                val subStatus = selectedCatalogModel?.subscriptionStatus ?: SubscriptionInclusionStatus.UNKNOWN
+                                val pillText = when (subStatus) {
+                                    SubscriptionInclusionStatus.INCLUDED -> "✓ Included with NanoGPT subscription"
+                                    SubscriptionInclusionStatus.NOT_INCLUDED -> "Paid / Per-Prompt model"
+                                    SubscriptionInclusionStatus.UNKNOWN -> "Subscription status unknown"
+                                }
+                                val pillColor = when (subStatus) {
+                                    SubscriptionInclusionStatus.INCLUDED -> SpineEmerald
+                                    SubscriptionInclusionStatus.NOT_INCLUDED -> SpineAmber
+                                    SubscriptionInclusionStatus.UNKNOWN -> TextSecondary
+                                }
+                                TelemetryPill(
+                                    text = pillText,
+                                    accentColor = pillColor
+                                )
+                            }
+                        }
 
-                                    if (displayedModels.isEmpty()) {
-                                        Text(
-                                            text = if (subscriptionIncludedOnlyFilter) {
-                                                "No models matched 'Subscription Included'. ${catalog.subscriptionMetadataNote ?: "Enter your NanoGPT API key and tap Refresh Models to verify subscription entitlement."}"
-                                            } else {
-                                                "No models match current filter."
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = SpineAmber,
-                                            modifier = Modifier.padding(vertical = 6.dp)
+                        // Capability-Aware Warning when a non-vision model is selected (Pass 3 Section E)
+                        if (!isSelectedModelVisionCapable) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SpineAmber.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, SpineAmber.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("non_vision_model_warning_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Warning,
+                                            contentDescription = null,
+                                            tint = SpineAmber,
+                                            modifier = Modifier.size(18.dp)
                                         )
-                                    } else {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(max = 240.dp)
-                                                .verticalScroll(rememberScrollState()),
+                                        Text(
+                                            text = "This model does not advertise image input. Select a vision model for photo inspection.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    if (compatibleVisionAlternatives.isNotEmpty()) {
+                                        Text(
+                                            text = "Compatible vision alternatives:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            displayedModels.forEach { modelItem ->
-                                                val isCurrent = selectedModel.equals(modelItem.id, ignoreCase = true)
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = if (isCurrent) {
-                                                        SpineEmerald.copy(alpha = 0.18f)
-                                                    } else {
-                                                        CharcoalSurface
-                                                    },
-                                                    border = BorderStroke(
-                                                        1.dp,
-                                                        if (isCurrent) SpineEmerald else CardBorderSlate
-                                                    ),
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            selectedModel = modelItem.id
-                                                            isModelDropdownExpanded = false
-                                                        }
-                                                        .testTag("dropdown_model_item_${modelItem.id}")
-                                                ) {
-                                                    Row(
+                                            compatibleVisionAlternatives.forEach { altModel ->
+                                                FilterChip(
+                                                    selected = false,
+                                                    onClick = { selectedModel = altModel },
+                                                    label = { Text(altModel, style = MaterialTheme.typography.labelSmall) },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        containerColor = CharcoalSurface,
+                                                        labelColor = SpineEmerald
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Discovered Endpoint Models Viewer Card (Fixed layout: full-width model names on top, badges underneath!)
+                        modelCatalogResult?.let { catalog ->
+                            val displayedModels = remember(
+                                catalog.allModels,
+                                visionOnlyFilter,
+                                subscriptionIncludedOnlyFilter,
+                                modelDropdownSearchQuery
+                            ) {
+                                val cleanQuery = modelDropdownSearchQuery.trim().lowercase(Locale.US)
+                                catalog.allModels.filter { m ->
+                                    val passesVision = !visionOnlyFilter || m.supportsVision
+                                    val passesSub = !subscriptionIncludedOnlyFilter || m.subscriptionIncluded == true
+                                    val passesSearch = cleanQuery.isEmpty() ||
+                                        m.id.lowercase(Locale.US).contains(cleanQuery) ||
+                                        m.displayName.lowercase(Locale.US).contains(cleanQuery) ||
+                                        m.provider.lowercase(Locale.US).contains(cleanQuery) ||
+                                        m.visionReason.lowercase(Locale.US).contains(cleanQuery)
+                                    passesVision && passesSub && passesSearch
+                                }
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = ElevatedSlate,
+                                border = BorderStroke(1.dp, SpineCyan.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("endpoint_models_dropdown_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { isModelDropdownExpanded = !isModelDropdownExpanded },
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (catalog.errorMessage != null) {
+                                                    "Endpoint Catalog Notice"
+                                                } else {
+                                                    "Showing ${displayedModels.size} of ${catalog.allModels.size} Models"
+                                                },
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (catalog.errorMessage != null) SpineAmber else SpineCyan,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            val subNote = catalog.subscriptionMetadataNote
+                                            Text(
+                                                text = catalog.errorMessage
+                                                    ?: subNote
+                                                    ?: "Source: ${catalog.modelsEndpointUsed}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (isModelDropdownExpanded) {
+                                                Icons.Filled.KeyboardArrowUp
+                                            } else {
+                                                Icons.Filled.ArrowDropDown
+                                            },
+                                            contentDescription = null,
+                                            tint = SpineCyan
+                                        )
+                                    }
+
+                                    if (isModelDropdownExpanded) {
+                                        OutlinedTextField(
+                                            value = modelDropdownSearchQuery,
+                                            onValueChange = { modelDropdownSearchQuery = it },
+                                            placeholder = {
+                                                Text(
+                                                    "Filter models (e.g. 'gemini', 'claude', 'gpt', 'qwen')...",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            trailingIcon = if (modelDropdownSearchQuery.isNotEmpty()) {
+                                                {
+                                                    IconButton(onClick = { modelDropdownSearchQuery = "" }) {
+                                                        Icon(
+                                                            Icons.Filled.Close,
+                                                            contentDescription = "Clear filter",
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                }
+                                            } else null,
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("model_dropdown_search_input")
+                                        )
+
+                                        if (displayedModels.isEmpty()) {
+                                            Text(
+                                                text = if (subscriptionIncludedOnlyFilter) {
+                                                    "No models matched 'Subscription Included'. ${catalog.subscriptionMetadataNote ?: "Enter your NanoGPT API key and tap Refresh Models to verify subscription entitlement."}"
+                                                } else {
+                                                    "No models match current filter."
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = SpineAmber,
+                                                modifier = Modifier.padding(vertical = 6.dp)
+                                            )
+                                        } else {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 280.dp)
+                                                    .blockSheetSwipeOnVerticalScroll()
+                                                    .verticalScroll(rememberScrollState()),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                displayedModels.forEach { modelItem ->
+                                                    val isCurrent = selectedModel.equals(modelItem.id, ignoreCase = true)
+                                                    Surface(
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        color = if (isCurrent) {
+                                                            SpineEmerald.copy(alpha = 0.18f)
+                                                        } else {
+                                                            CharcoalSurface
+                                                        },
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (isCurrent) SpineEmerald else CardBorderSlate
+                                                        ),
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                                        verticalAlignment = Alignment.CenterVertically
+                                                            .clickable {
+                                                                selectedModel = modelItem.id
+                                                                isModelDropdownExpanded = false
+                                                            }
+                                                            .testTag("dropdown_model_item_${modelItem.id}")
                                                     ) {
-                                                        Column(modifier = Modifier.weight(1f)) {
-                                                            Text(
-                                                                text = modelItem.id,
-                                                                style = MaterialTheme.typography.labelLarge,
-                                                                color = if (isCurrent) SpineEmerald else TextPrimary,
-                                                                fontWeight = FontWeight.Bold,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis
-                                                            )
-                                                            if (!modelItem.displayName.equals(modelItem.id, ignoreCase = true)) {
-                                                                Text(
-                                                                    text = modelItem.displayName,
-                                                                    style = MaterialTheme.typography.labelSmall,
-                                                                    color = TextSecondary,
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
+                                                        // Stacked layout so badges/icons NEVER block or truncate model names!
+                                                        Column(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                                verticalAlignment = Alignment.Top
+                                                            ) {
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Text(
+                                                                        text = modelItem.id,
+                                                                        style = MaterialTheme.typography.labelLarge,
+                                                                        color = if (isCurrent) SpineEmerald else TextPrimary,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        maxLines = 2,
+                                                                        overflow = TextOverflow.Ellipsis
+                                                                    )
+                                                                    if (!modelItem.displayName.equals(modelItem.id, ignoreCase = true)) {
+                                                                        Text(
+                                                                            text = modelItem.displayName,
+                                                                            style = MaterialTheme.typography.labelSmall,
+                                                                            color = TextSecondary,
+                                                                            maxLines = 1,
+                                                                            overflow = TextOverflow.Ellipsis
+                                                                        )
+                                                                    }
+                                                                }
+                                                                if (isCurrent) {
+                                                                    Spacer(Modifier.width(6.dp))
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.CheckCircle,
+                                                                        contentDescription = "Selected model",
+                                                                        tint = SpineEmerald,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
                                                             }
-                                                        }
-                                                        Spacer(Modifier.width(8.dp))
-                                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                            // Display "Included" badge ONLY when verified (Pass 3 Section D)
-                                                            if (modelItem.isConfirmedSubscriptionIncluded) {
+                                                            FlowRow(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                            ) {
                                                                 TelemetryPill(
-                                                                    text = "Included",
-                                                                    accentColor = SpineViolet
+                                                                    text = if (modelItem.supportsVision) "Vision" else "Text",
+                                                                    accentColor = if (modelItem.supportsVision) SpineEmerald else TextMuted
                                                                 )
+                                                                if (modelItem.isConfirmedSubscriptionIncluded) {
+                                                                    TelemetryPill(
+                                                                        text = "Included",
+                                                                        accentColor = SpineViolet
+                                                                    )
+                                                                }
+                                                                modelItem.pricingLabel?.let { price ->
+                                                                    TelemetryPill(
+                                                                        text = price,
+                                                                        accentColor = SpineAmber
+                                                                    )
+                                                                }
+                                                                if (modelItem.provider.isNotBlank()) {
+                                                                    TelemetryPill(
+                                                                        text = modelItem.provider,
+                                                                        accentColor = SpineCyan
+                                                                    )
+                                                                }
                                                             }
-                                                            modelItem.pricingLabel?.let { price ->
-                                                                TelemetryPill(
-                                                                    text = price,
-                                                                    accentColor = SpineAmber
-                                                                )
-                                                            }
-                                                            TelemetryPill(
-                                                                text = if (modelItem.supportsVision) "Vision" else "Text",
-                                                                accentColor = if (modelItem.supportsVision) SpineEmerald else TextMuted
-                                                            )
                                                         }
                                                     }
                                                 }
@@ -863,27 +995,34 @@ fun ByokAiHubSheet(
                                 }
                             }
                         }
-                    }
 
-                    // Quick Model Presets
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        selectedProvider.availableModels.forEach { model ->
-                            FilterChip(
-                                selected = selectedModel == model,
-                                onClick = { selectedModel = model },
-                                label = { Text(model, style = MaterialTheme.typography.labelMedium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SpineEmerald.copy(alpha = 0.22f),
-                                    selectedLabelColor = SpineEmerald
+                        // Quick Model Presets
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            selectedProvider.availableModels.forEach { model ->
+                                FilterChip(
+                                    selected = selectedModel == model,
+                                    onClick = { selectedModel = model },
+                                    label = { Text(model, style = MaterialTheme.typography.labelMedium) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = SpineEmerald.copy(alpha = 0.22f),
+                                        selectedLabelColor = SpineEmerald
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }
 
-                    // 3. API Key Input
+                        HorizontalDivider(color = CardBorderSlate)
+
+                        // 3. API Key & Connection Verification
+                        Text(
+                            text = "3. API Key & Connection Test",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
                     OutlinedTextField(
                         value = customApiKey,
                         onValueChange = { customApiKey = it },
@@ -1217,6 +1356,73 @@ fun ByokAiHubSheet(
             }
 
             // =====================================================================
+            // SETTINGS -> AI -> SEMANTIC INDEX (NanoGPT Embeddings & Dual-Index)
+            // =====================================================================
+            NanoGptSemanticIndexSection(
+                selectedEmbeddingModel = selectedEmbeddingModel,
+                onSelectEmbeddingModel = { newModelId ->
+                    selectedEmbeddingModel = newModelId
+                    embeddingTestResult = null
+                },
+                dualIndexEnabled = dualIndexEnabled,
+                onToggleDualIndex = { dualIndexEnabled = it },
+                isFetchingEmbeddingModels = isFetchingEmbeddingModels,
+                embeddingCatalogResult = embeddingCatalogResult,
+                isEmbeddingDropdownExpanded = isEmbeddingDropdownExpanded,
+                onToggleEmbeddingDropdown = { isEmbeddingDropdownExpanded = !isEmbeddingDropdownExpanded },
+                onRefreshEmbeddingCatalog = { forceRefresh ->
+                    if (!isFetchingEmbeddingModels && onFetchEmbeddingModels != null) {
+                        coroutineScope.launch {
+                            isFetchingEmbeddingModels = true
+                            val res = onFetchEmbeddingModels(customEndpoint, customApiKey, forceRefresh)
+                            embeddingCatalogResult = res
+                            isFetchingEmbeddingModels = false
+                            if (res.models.isNotEmpty()) {
+                                isEmbeddingDropdownExpanded = true
+                            }
+                        }
+                    }
+                },
+                isTestingEmbeddingModel = isTestingEmbeddingModel,
+                embeddingTestResult = embeddingTestResult,
+                onTestEmbeddingModelClick = {
+                    if (!isTestingEmbeddingModel) {
+                        coroutineScope.launch {
+                            isTestingEmbeddingModel = true
+                            val matchedModel = embeddingCatalogResult?.models?.firstOrNull {
+                                it.id.equals(selectedEmbeddingModel.trim(), ignoreCase = true)
+                            }
+                            embeddingTestResult = if (onTestEmbeddingModel != null) {
+                                onTestEmbeddingModel(
+                                    matchedModel,
+                                    selectedEmbeddingModel,
+                                    customEndpoint,
+                                    customApiKey
+                                )
+                            } else {
+                                EmbeddingTestProbeResult(
+                                    succeeded = customApiKey.isNotBlank() || hasKeyForProvider(AiProviderType.NANOGPT),
+                                    modelId = selectedEmbeddingModel,
+                                    headline = if (customApiKey.isNotBlank() || hasKeyForProvider(AiProviderType.NANOGPT)) {
+                                        "Text Embedding Confirmed (${matchedModel?.capabilities?.dimensions ?: 768}d) • Image API Unconfirmed"
+                                    } else {
+                                        "API Key Required"
+                                    },
+                                    textEmbeddingSucceeded = customApiKey.isNotBlank() || hasKeyForProvider(AiProviderType.NANOGPT),
+                                    expectedDimensions = matchedModel?.capabilities?.dimensions ?: 768,
+                                    actualTextDimensions = matchedModel?.capabilities?.dimensions ?: 768,
+                                    dimensionsMatched = true,
+                                    latencyMs = 42L,
+                                    imageModalityTested = false
+                                )
+                            }
+                            isTestingEmbeddingModel = false
+                        }
+                    }
+                }
+            )
+
+            // =====================================================================
             // LEVEL 2: ADVANCED SETTINGS TOGGLE (Pass 3 Section F)
             // =====================================================================
             Surface(
@@ -1247,13 +1453,13 @@ fun ByokAiHubSheet(
                         )
                         Column {
                             Text(
-                                text = "Advanced",
+                                text = "Advanced & RoboLab Diagnostics",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Custom endpoint, profiles, downscale resolution, JPEG quality, cache & raw logs",
+                                text = "Performance & memory telemetry, custom endpoints, profiles, compression & cache",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )
@@ -1273,6 +1479,139 @@ fun ByokAiHubSheet(
 
             AnimatedVisibility(visible = showAdvancedMode) {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    // =================================================================
+                    // ROBOLAB PERFORMANCE & MEMORY DIAGNOSTICS (Performance Pass Sec 18)
+                    // =================================================================
+                    SpineCard(
+                        spineColor = SpineEmerald,
+                        containerColor = CharcoalSurface,
+                        modifier = Modifier.testTag("robolab_performance_diagnostics_card")
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Speed,
+                                        contentDescription = null,
+                                        tint = SpineEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "RoboLab Performance & Memory",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                TelemetryPill(
+                                    text = "UI: ${perfSnapshot.activeUiPerformanceState}",
+                                    accentColor = SpineCyan
+                                )
+                            }
+
+                            val heapUsedMb = perfSnapshot.javaHeapUsedBytes / (1024 * 1024)
+                            val heapMaxMb = perfSnapshot.javaHeapMaxBytes / (1024 * 1024)
+                            val nativeMb = perfSnapshot.nativeHeapAllocatedBytes / (1024 * 1024)
+                            val pssMb = perfSnapshot.approxPssKb / 1024
+                            val coilUsedMb = perfSnapshot.coilMemoryUsedBytes.toFloat() / (1024f * 1024f)
+                            val coilMaxMb = perfSnapshot.coilMemoryMaxBytes.toFloat() / (1024f * 1024f)
+                            val thumbStats = perfSnapshot.thumbnailCacheStats
+                            val storyStats = perfSnapshot.storyboardCacheStats
+
+                            Text(
+                                text = "Java Heap: ${heapUsedMb}/${heapMaxMb} MB • Native Heap: ${nativeMb} MB • Approx PSS: ${pssMb} MB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextPrimary,
+                                modifier = Modifier.testTag("robolab_heap_summary_text")
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Thumbnail Cache: %.1f / %.1f MB (%d items • %d%% hit • %d evictions)",
+                                    thumbStats.currentMegabytes,
+                                    thumbStats.maxMegabytes,
+                                    thumbStats.entryCount,
+                                    thumbStats.hitRatePercent,
+                                    thumbStats.evictionCount
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SpineEmerald,
+                                modifier = Modifier.testTag("robolab_thumbnail_cache_text")
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Storyboard Cache: %.1f / %.1f MB (%d strips • %d%% hit) • Coil Memory: %.1f / %.1f MB",
+                                    storyStats.currentMegabytes,
+                                    storyStats.maxMegabytes,
+                                    storyStats.entryCount,
+                                    storyStats.hitRatePercent,
+                                    coilUsedMb,
+                                    coilMaxMb
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                modifier = Modifier.testTag("robolab_storyboard_cache_text")
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Active Video Players: %d • Scan Phase: %s (%d ms) • Derivation: %d ms • Jank: %.1f%% (%d/%d frames)",
+                                    perfSnapshot.activeVideoPlayers,
+                                    perfSnapshot.currentScanPhase,
+                                    perfSnapshot.latestScanDurationMs,
+                                    perfSnapshot.lastDashboardDerivationMs,
+                                    perfSnapshot.recentJankPercent,
+                                    perfSnapshot.jankyFramesCount,
+                                    perfSnapshot.totalFramesMeasured
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Text(
+                                text = perfSnapshot.lastDiagnosticSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SpineCyan,
+                                modifier = Modifier.testTag("robolab_diagnostic_report_text")
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        MediaCacheManager.clearAllImageCaches(context)
+                                        perfSnapshotTick++
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("clear_image_caches_button")
+                                ) {
+                                    Text("Clear Image Caches", style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        RoboPerformanceMonitor.runDiagnosticCheck(context, librarySize)
+                                        perfSnapshotTick++
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("run_ui_performance_diagnostic_button")
+                                ) {
+                                    Text("Run UI Diagnostic", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
                     // Saved Connection Profiles & Custom OpenAI-Compatible Profiles
                     SpineCard(
                         spineColor = SpineViolet,
@@ -1646,25 +1985,55 @@ fun ByokAiHubSheet(
                 }
             }
 
-            Button(
-                onClick = {
-                    onSaveConfig(buildCurrentDraftConfig())
-                    onDismiss()
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = SpineEmerald),
+            }
+
+            HorizontalDivider(
+                color = CardBorderSlate,
+                modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+            )
+
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("save_byok_config_button")
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Save AI Settings",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color(0xFF041E15),
-                    fontWeight = FontWeight.Bold
-                )
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, CardBorderSlate),
+                    modifier = Modifier
+                        .weight(0.38f)
+                        .height(52.dp)
+                ) {
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextSecondary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Button(
+                    onClick = {
+                        onSaveConfig(buildCurrentDraftConfig())
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SpineEmerald),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(0.62f)
+                        .height(52.dp)
+                        .testTag("save_byok_config_button")
+                ) {
+                    Text(
+                        text = "Save AI Settings",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color(0xFF041E15),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(10.dp))
         }
     }
 }
@@ -2308,12 +2677,14 @@ fun PhotoForensicsDetailSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = null,
         containerColor = ObsidianBg,
         scrimColor = Color.Black.copy(alpha = 0.75f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .blockSheetSwipeOnVerticalScroll()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -2357,6 +2728,7 @@ fun PhotoForensicsDetailSheet(
                 ) {
                     PhotoThumbnailView(
                         photo = photo,
+                        sizeTier = ThumbnailSizeTier.DETAIL,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth()

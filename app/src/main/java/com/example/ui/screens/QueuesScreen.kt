@@ -25,6 +25,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import com.example.ui.components.RoboPerformanceMonitor
+import com.example.ui.components.ThumbnailSizeTier
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -177,6 +181,20 @@ fun QueuesScreen(
         buildHomeCleanupGroups(uiState.activePhotos, uiState.smartBatches)
     }
 
+    // Genuinely lazy 3-item photo rows flattened directly into the parent LazyColumn (Performance Pass Section 6)
+    val lazyPhotoRows = remember(filteredPhotos) {
+        filteredPhotos.take(90).chunked(3)
+    }
+
+    val homeListState = rememberLazyListState()
+    LaunchedEffect(homeListState.isScrollInProgress) {
+        if (homeListState.isScrollInProgress) {
+            RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.HOME_SCROLL)
+        } else if (RoboPerformanceMonitor.currentUiState == RoboPerformanceMonitor.UiPerfState.HOME_SCROLL) {
+            RoboPerformanceMonitor.setUiState(RoboPerformanceMonitor.UiPerfState.IDLE)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -184,6 +202,7 @@ fun QueuesScreen(
             .testTag("queues_screen")
     ) {
         LazyColumn(
+            state = homeListState,
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 680.dp)
@@ -192,9 +211,12 @@ fun QueuesScreen(
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // 1. Primary Hero Card — "How much can RoboPhoto help me clean?" + "Your Memories Organized by AI" (Pass 4 Section B + Concept UI)
-            item {
+            item(key = "home_hero_card", contentType = "hero_card") {
                 HomeCleanupHeroCard(
-                    allPhotos = uiState.activePhotos,
+                    photoCount = uiState.photoCount,
+                    videoCount = uiState.videoCount,
+                    folderCount = uiState.folderCount,
+                    peoplePhotoCount = uiState.peoplePhotoCount,
                     cleanableBytes = uiState.totalCleanableBytes,
                     readyToReviewCount = uiState.unreviewedCount,
                     vaultCount = uiState.vaultPhotos.size,
@@ -216,15 +238,15 @@ fun QueuesScreen(
 
             // 1B. Storage Health Ring Card & Recent Moments Strip (from RoboPhoto UI Concept)
             if (uiState.activePhotos.isNotEmpty()) {
-                item {
+                item(key = "home_storage_health_ring", contentType = "storage_health") {
                     StorageHealthRingCard(
-                        allPhotos = uiState.activePhotos,
+                        totalLibraryBytes = uiState.totalLibraryBytes,
                         cleanableBytes = uiState.totalCleanableBytes,
                         onClick = onOpenGoalPlanner
                     )
                 }
 
-                item {
+                item(key = "home_recent_moments", contentType = "recent_moments") {
                     RecentMomentsPortraitStrip(
                         allPhotos = uiState.activePhotos,
                         onInspectPhotoDetail = onInspectPhotoDetail,
@@ -234,7 +256,7 @@ fun QueuesScreen(
             }
 
             // 2. Cleanup Groups (Duplicates, Screenshots, Similar Photos, Blurry, Large Videos, Documents)
-            item {
+            item(key = "home_cleanup_groups_header", contentType = "section_header") {
                 RoboSectionHeader(
                     title = "Cleanup Groups",
                     subtitle = "Tap any group to start reviewing",
@@ -256,7 +278,7 @@ fun QueuesScreen(
             }
 
             if (uiState.smartBatches.isEmpty()) {
-                item {
+                item(key = "home_cleanup_groups_empty", contentType = "empty_state") {
                     SectionEmptyStateCard(
                         title = "All Cleanup Groups Clear",
                         message = "You've reviewed all flagged items. Scan your library or add photos to check for new duplicates and clutter.",
@@ -264,7 +286,7 @@ fun QueuesScreen(
                     )
                 }
             } else {
-                item {
+                item(key = "home_cleanup_groups_grid", contentType = "cleanup_groups_grid") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         cleanupGroupCards.chunked(2).forEach { rowPair ->
                             Row(
@@ -306,7 +328,7 @@ fun QueuesScreen(
 
             // 3. AI Suggestions (Pass 4 Section B)
             if (uiState.homeSuggestions.isNotEmpty()) {
-                item {
+                item(key = "home_ai_suggestions", contentType = "ai_suggestions") {
                     AiHomeSuggestionsStrip(
                         suggestions = uiState.homeSuggestions,
                         onOpenSuggestion = onOpenAiSuggestion,
@@ -315,19 +337,39 @@ fun QueuesScreen(
                 }
             }
 
-            // 4. Browse & Search Library (Pass 4 Section B)
-            item {
-                BrowseAndSearchSection(
+            // 4. Browse & Search Header + Genuinely Lazy Photo Rows (Performance Pass Section 6)
+            item(key = "home_browse_search_header", contentType = "browse_search_header") {
+                BrowseAndSearchFilterHeader(
                     searchQuery = uiState.searchQuery,
                     onSearchQueryChange = onSearchQueryChange,
                     selectedCategory = uiState.selectedCategoryFilter,
                     onSelectCategory = onSelectCategory,
-                    filteredPhotos = filteredPhotos,
-                    onInspectPhotoDetail = onInspectPhotoDetail
+                    totalFilteredCount = filteredPhotos.size
                 )
             }
 
-            item {
+            if (filteredPhotos.isEmpty()) {
+                item(key = "home_browse_search_empty", contentType = "empty_state") {
+                    SectionEmptyStateCard(
+                        title = "No Matching Media",
+                        message = "Try clearing your search or selecting another category filter.",
+                        icon = Icons.Filled.FolderOpen
+                    )
+                }
+            } else {
+                items(
+                    items = lazyPhotoRows,
+                    key = { row -> "home_photo_row_${row.first().stableIdentityKey}" },
+                    contentType = { "home_photo_grid_row" }
+                ) { rowItems ->
+                    HomeLazyPhotoGridRow(
+                        rowItems = rowItems,
+                        onInspectPhotoDetail = onInspectPhotoDetail
+                    )
+                }
+            }
+
+            item(key = "home_bottom_spacer", contentType = "spacer") {
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -466,7 +508,10 @@ private fun buildHomeCleanupGroups(
  */
 @Composable
 private fun HomeCleanupHeroCard(
-    allPhotos: List<PhotoEntity>,
+    photoCount: Int,
+    videoCount: Int,
+    folderCount: Int,
+    peoplePhotoCount: Int,
     cleanableBytes: Long,
     readyToReviewCount: Int,
     vaultCount: Int,
@@ -487,19 +532,8 @@ private fun HomeCleanupHeroCard(
     val formattedCount = remember(readyToReviewCount) {
         NumberFormat.getIntegerInstance(Locale.US).format(readyToReviewCount)
     }
-    val photoCount = remember(allPhotos) { allPhotos.count { !it.isVideo } }
-    val videoCount = remember(allPhotos) { allPhotos.count { it.isVideo } }
-    val placesOrFoldersCount = remember(allPhotos) {
-        allPhotos.map { it.folderName.ifBlank { "Camera" } }.distinct().size.coerceAtLeast(1)
-    }
-    val peopleCount = remember(allPhotos) {
-        allPhotos.count {
-            it.faceCount > 0 ||
-                it.semanticLabels.contains("person", ignoreCase = true) ||
-                it.semanticLabels.contains("portrait", ignoreCase = true) ||
-                it.sceneDescription.contains("person", ignoreCase = true)
-        }
-    }
+    val placesOrFoldersCount = folderCount.coerceAtLeast(1)
+    val peopleCount = peoplePhotoCount
 
     RoboCard(
         containerColor = CharcoalSurface,
@@ -851,6 +885,7 @@ private fun CleanupGroupCompactCard(
                             photo = photo,
                             showBadges = false,
                             cornerRadius = 8.dp,
+                            sizeTier = ThumbnailSizeTier.MICRO,
                             modifier = Modifier.size(40.dp)
                         )
                     }
@@ -1071,6 +1106,7 @@ private fun AiHomeSuggestionsStrip(
                                             photo = photo,
                                             showBadges = false,
                                             cornerRadius = 6.dp,
+                                            sizeTier = ThumbnailSizeTier.MICRO,
                                             modifier = Modifier.size(34.dp)
                                         )
                                     }
@@ -1153,21 +1189,21 @@ private fun AiHomeSuggestionsStrip(
 }
 
 /**
- * Browse & Search section on Home (Pass 4 Section B).
+ * Browse & Search filter header on Home (Performance Pass Section 6:
+ * separated from the lazy photo rows so each 3-photo row is a true LazyColumn item).
  */
 @Composable
-private fun BrowseAndSearchSection(
+private fun BrowseAndSearchFilterHeader(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     selectedCategory: PhotoCategory?,
     onSelectCategory: (PhotoCategory?) -> Unit,
-    filteredPhotos: List<PhotoEntity>,
-    onInspectPhotoDetail: (PhotoEntity) -> Unit
+    totalFilteredCount: Int
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         RoboSectionHeader(
             title = "Browse & Search",
-            subtitle = "${filteredPhotos.size} items in library"
+            subtitle = "$totalFilteredCount items in library"
         )
 
         OutlinedTextField(
@@ -1235,46 +1271,40 @@ private fun BrowseAndSearchSection(
                 )
             }
         }
+    }
+}
 
-        if (filteredPhotos.isEmpty()) {
-            SectionEmptyStateCard(
-                title = "No Matching Media",
-                message = "Try clearing your search or selecting another category filter.",
-                icon = Icons.Filled.FolderOpen
-            )
-        } else {
-            val chunkedRows = remember(filteredPhotos) { filteredPhotos.take(24).chunked(3) }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                chunkedRows.forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        rowItems.forEach { photo ->
-                            RoboMediaCard(
-                                onClick = { onInspectPhotoDetail(photo) },
-                                isBestShot = photo.isBestShotInCluster,
-                                isSelected = photo.triageStatusEnum == TriageStatus.KEEP,
-                                cornerRadius = 12.dp,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(116.dp)
-                                    .testTag("grid_photo_${photo.id}")
-                            ) {
-                                PhotoThumbnailView(
-                                    photo = photo,
-                                    showBadges = true,
-                                    cornerRadius = 12.dp,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        }
-                        repeat(3 - rowItems.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
+@Composable
+private fun HomeLazyPhotoGridRow(
+    rowItems: List<PhotoEntity>,
+    onInspectPhotoDetail: (PhotoEntity) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        rowItems.forEach { photo ->
+            RoboMediaCard(
+                onClick = { onInspectPhotoDetail(photo) },
+                isBestShot = photo.isBestShotInCluster,
+                isSelected = photo.triageStatusEnum == TriageStatus.KEEP,
+                cornerRadius = 12.dp,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(116.dp)
+                    .testTag("grid_photo_${photo.id}")
+            ) {
+                PhotoThumbnailView(
+                    photo = photo,
+                    showBadges = true,
+                    cornerRadius = 12.dp,
+                    sizeTier = ThumbnailSizeTier.GRID,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
+        }
+        repeat(3 - rowItems.size) {
+            Spacer(modifier = Modifier.weight(1f))
         }
     }
 }
@@ -1307,15 +1337,13 @@ private fun HeroStatColumn(
  */
 @Composable
 private fun StorageHealthRingCard(
-    allPhotos: List<PhotoEntity>,
+    totalLibraryBytes: Long,
     cleanableBytes: Long,
     onClick: () -> Unit
 ) {
-    val totalLibraryBytes = remember(allPhotos) {
-        allPhotos.sumOf { it.fileSizeBytes }.coerceAtLeast(1L)
-    }
-    val cleanRatio = remember(totalLibraryBytes, cleanableBytes) {
-        ((totalLibraryBytes - cleanableBytes).toFloat() / totalLibraryBytes.toFloat()).coerceIn(0.15f, 0.98f)
+    val safeTotalBytes = totalLibraryBytes.coerceAtLeast(1L)
+    val cleanRatio = remember(safeTotalBytes, cleanableBytes) {
+        ((safeTotalBytes - cleanableBytes).toFloat() / safeTotalBytes.toFloat()).coerceIn(0.15f, 0.98f)
     }
     val healthPercent = (cleanRatio * 100f).toInt()
     val haptic = LocalHapticFeedback.current
@@ -1530,6 +1558,7 @@ private fun RecentMomentsPortraitStrip(
                             photo = photo,
                             showBadges = false,
                             cornerRadius = 10.dp,
+                            sizeTier = ThumbnailSizeTier.GRID,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(106.dp)

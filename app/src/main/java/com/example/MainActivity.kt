@@ -11,6 +11,8 @@ import com.example.data.security.EncryptedMediaCache
 import com.example.domain.ai.ByokAiAdapterLayer
 import com.example.domain.scanner.MediaScannerEngine
 import com.example.ui.LuminaApp
+import com.example.ui.components.MediaCacheManager
+import com.example.ui.components.RoboPerformanceMonitor
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.LuminaViewModel
 
@@ -21,6 +23,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val appContext = applicationContext
+        MediaCacheManager.initialize(appContext)
+        RoboPerformanceMonitor.attachWindowFrameMetrics(this)
+
         val database = LuminaDatabase.getInstance(appContext)
         val encryptedCache = EncryptedMediaCache(appContext)
         val scannerEngine = MediaScannerEngine(encryptedCache)

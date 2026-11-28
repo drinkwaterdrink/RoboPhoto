@@ -234,7 +234,9 @@ data class AiAdapterConfig(
     val privacyMode: PrivacyMode = PrivacyMode.HYBRID_SMART_TIER,
     val maxImageDimensionPx: Int = 512,
     val jpegQuality: Int = 75,
-    val skipPrivacyPreviewDialog: Boolean = false
+    val skipPrivacyPreviewDialog: Boolean = false,
+    val selectedEmbeddingModel: String = "jina-clip-v1",
+    val dualIndexEnabled: Boolean = true
 ) {
     val activeProfile: ByokConnectionProfile?
         get() = profiles.find { it.id == activeProfileId } ?: profiles.firstOrNull()
@@ -392,6 +394,9 @@ class ByokAiAdapterLayer(
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    val nanoGptEmbeddingBackend: NanoGptMultimodalEmbeddingBackend =
+        NanoGptMultimodalEmbeddingBackend(okHttpClient, encryptedCache)
+
     fun loadConfig(): AiAdapterConfig {
         val profilesJsonStr = encryptedCache.peekWithoutStats("byok_profiles_json")
         val loadedProfiles = if (!profilesJsonStr.isNullOrBlank()) {
@@ -456,6 +461,9 @@ class ByokAiAdapterLayer(
         val maxDim = encryptedCache.peekWithoutStats("byok_max_dim")?.toIntOrNull() ?: 512
         val jpegQual = encryptedCache.peekWithoutStats("byok_jpeg_quality")?.toIntOrNull() ?: 75
         val skipPreview = encryptedCache.peekWithoutStats("byok_skip_privacy_preview") == "true"
+        val selectedEmbedding = encryptedCache.peekWithoutStats("byok_embedding_model")
+            ?.takeIf { it.isNotBlank() } ?: "jina-clip-v1"
+        val dualIndex = encryptedCache.peekWithoutStats("byok_dual_index_enabled")?.let { it != "false" } ?: true
 
         return AiAdapterConfig(
             activeProfileId = matchedProfile.id,
@@ -468,7 +476,9 @@ class ByokAiAdapterLayer(
             privacyMode = privacy,
             maxImageDimensionPx = maxDim,
             jpegQuality = jpegQual,
-            skipPrivacyPreviewDialog = skipPreview
+            skipPrivacyPreviewDialog = skipPreview,
+            selectedEmbeddingModel = selectedEmbedding,
+            dualIndexEnabled = dualIndex
         )
     }
 
@@ -489,8 +499,108 @@ class ByokAiAdapterLayer(
                 "byok_privacy" to config.privacyMode.name,
                 "byok_max_dim" to config.maxImageDimensionPx.toString(),
                 "byok_jpeg_quality" to config.jpegQuality.toString(),
-                "byok_skip_privacy_preview" to config.skipPrivacyPreviewDialog.toString()
+                "byok_skip_privacy_preview" to config.skipPrivacyPreviewDialog.toString(),
+                "byok_embedding_model" to config.selectedEmbeddingModel.trim().ifEmpty { "jina-clip-v1" },
+                "byok_dual_index_enabled" to config.dualIndexEnabled.toString()
             )
+        )
+    }
+
+    /**
+     * Fetches the live NanoGPT embedding model catalog from `GET https://api.nano-gpt.com/api/v1/embedding-models`.
+     */
+    suspend fun fetchNanoGptEmbeddingModels(
+        rawEndpoint: String = "",
+        apiKeyOverride: String = "",
+        forceRefresh: Boolean = false
+    ): EmbeddingModelCatalogResult {
+        val effectiveKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, apiKeyOverride)
+        return nanoGptEmbeddingBackend.fetchEmbeddingModelsCatalog(
+            rawEndpoint = rawEndpoint,
+            apiKey = effectiveKey,
+            forceRefresh = forceRefresh
+        )
+    }
+
+    /**
+     * Runs `[Test Embedding Model]` against `POST https://api.nano-gpt.com/api/v1/embeddings`
+     * using a small known compact text and (only if documented) an app-generated synthetic image.
+     * Never uploads user media.
+     */
+    suspend fun testNanoGptEmbeddingModel(
+        model: DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ): EmbeddingTestProbeResult {
+        val effectiveKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, apiKeyOverride)
+        return nanoGptEmbeddingBackend.testEmbeddingModel(
+            model = model,
+            modelIdOverride = modelIdOverride,
+            apiKey = effectiveKey,
+            rawEndpoint = rawEndpoint
+        )
+    }
+
+    /**
+     * Computes or retrieves Dual-Index vectors for [photo]:
+     * 1. Visual Vector (derived locally from raw pixels/perceptual features).
+     * 2. Semantic Vector (derived from compact normalized semantic text embedded via NanoGPT).
+     */
+    suspend fun computeOrFetchDualIndexVectors(
+        photo: PhotoEntity,
+        config: AiAdapterConfig = loadConfig()
+    ): DualIndexPhotoVectors = withContext(Dispatchers.IO) {
+        val visualVec = DualVectorIndexEngine.computeLocalVisualVector(photo)
+        val normalizedText = DualVectorIndexEngine.buildCompactNormalizedSemanticText(photo)
+        val embeddingModelId = config.selectedEmbeddingModel.trim().ifEmpty { "jina-clip-v1" }
+        val semanticCacheKey = "dual_sem_v1_${photo.dHash}_${embeddingModelId.hashCode()}_${normalizedText.hashCode()}"
+
+        val cachedSemanticRaw = encryptedCache.get(semanticCacheKey)
+        if (!cachedSemanticRaw.isNullOrBlank()) {
+            val decoded = DualVectorIndexEngine.decodeVectorFromJson(cachedSemanticRaw)
+            if (decoded != null) {
+                return@withContext DualIndexPhotoVectors(
+                    photoId = photo.id,
+                    dHash = photo.dHash,
+                    visualVector = visualVec,
+                    semanticVector = decoded.first,
+                    semanticModelId = decoded.second.ifEmpty { embeddingModelId },
+                    normalizedSemanticText = normalizedText
+                )
+            }
+        }
+
+        val apiKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, config.customApiKey)
+        val canCallEmbeddingApi = config.dualIndexEnabled &&
+            config.privacyMode != PrivacyMode.LOCAL_ONLY &&
+            apiKey.isNotBlank()
+
+        val semanticVec = if (canCallEmbeddingApi) {
+            val (vec, _) = nanoGptEmbeddingBackend.createTextEmbedding(
+                modelId = embeddingModelId,
+                inputText = normalizedText,
+                apiKey = apiKey,
+                rawEndpoint = config.customEndpointUrl
+            )
+            if (vec != null && vec.isNotEmpty()) {
+                encryptedCache.put(
+                    semanticCacheKey,
+                    DualVectorIndexEngine.encodeVectorToJson(vec, embeddingModelId, normalizedText)
+                )
+            }
+            vec
+        } else {
+            null
+        }
+
+        DualIndexPhotoVectors(
+            photoId = photo.id,
+            dHash = photo.dHash,
+            visualVector = visualVec,
+            semanticVector = semanticVec,
+            semanticModelId = embeddingModelId,
+            normalizedSemanticText = normalizedText
         )
     }
 
@@ -868,14 +978,9 @@ class ByokAiAdapterLayer(
             )
 
             val pricingObj = obj.optJSONObject("pricing")
-            val promptPrice = pricingObj?.optString("prompt")?.takeIf { it.isNotBlank() && it != "0" && it != "0.0" }
+            val promptPriceRaw = pricingObj?.optString("prompt")?.takeIf { it.isNotBlank() && it != "0" && it != "0.0" }
             val unitStr = pricingObj?.optString("unit").orEmpty()
-            val pricingLabel = when {
-                promptPrice != null && unitStr.contains("million", ignoreCase = true) -> "$$promptPrice/1M"
-                promptPrice != null -> "$$promptPrice/tok"
-                pricingObj != null && (pricingObj.optString("prompt") == "0" || pricingObj.optDouble("prompt", -1.0) == 0.0) -> "Free / $0"
-                else -> null
-            }
+            val pricingLabel = formatCleanModelPriceLabel(promptPriceRaw, unitStr, pricingObj)
 
             val (subIncluded, subReason) = evaluateSubscriptionInclusion(
                 obj = obj,
@@ -2129,42 +2234,87 @@ class ByokAiAdapterLayer(
         )
     }
 
+    private fun formatCleanModelPriceLabel(
+        promptPriceRaw: String?,
+        unitStr: String,
+        pricingObj: JSONObject?
+    ): String? {
+        if (pricingObj != null && (pricingObj.optString("prompt") == "0" || pricingObj.optDouble("prompt", -1.0) == 0.0)) {
+            return "Free / $0"
+        }
+        val raw = promptPriceRaw?.trim()?.removePrefix("$") ?: return null
+        val numeric = raw.toDoubleOrNull()
+        if (numeric == null) {
+            return if (unitStr.contains("million", ignoreCase = true)) "$$raw/1M" else "$$raw"
+        }
+        if (numeric <= 0.0) return "Free / $0"
+
+        // Convert per-token pricing (e.g. 0.00000015) into clean per-1M token pricing ($0.15/1M)
+        val perMillion = if (unitStr.contains("million", ignoreCase = true) || numeric >= 0.005) {
+            numeric
+        } else {
+            numeric * 1_000_000.0
+        }
+        val formatted = when {
+            perMillion >= 10.0 -> String.format(Locale.US, "%.1f", perMillion)
+            perMillion >= 0.10 -> String.format(Locale.US, "%.2f", perMillion).trimEnd('0').trimEnd('.')
+            perMillion >= 0.001 -> String.format(Locale.US, "%.3f", perMillion).trimEnd('0').trimEnd('.')
+            else -> String.format(Locale.US, "%.4f", perMillion).trimEnd('0').trimEnd('.')
+        }
+        return "$$formatted/1M"
+    }
+
     private fun downscaleAndEncodePhoto(
         photo: PhotoEntity,
         maxDimension: Int,
         jpegQuality: Int
     ): Triple<String, Int, String> {
         return try {
+            val safeMax = maxDimension.coerceIn(128, 768)
             val uri = Uri.parse(photo.uriString)
             val bitmap = when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == "content" -> {
                     runCatching {
-                        context.contentResolver.loadThumbnail(uri, Size(maxDimension, maxDimension), null)
+                        context.contentResolver.loadThumbnail(uri, Size(safeMax, safeMax), null)
                     }.getOrNull() ?: if (photo.isVideo) {
-                        extractVideoFrame(uri)
+                        extractVideoFrame(uri, safeMax)
                     } else {
-                        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                        decodeSampledStream(uri, safeMax)
                     }
                 }
-                photo.isVideo -> extractVideoFrame(uri)
-                uri.scheme == "file" -> BitmapFactory.decodeFile(File(uri.path ?: "").absolutePath)
-                uri.scheme == "content" -> context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it)
+                photo.isVideo -> extractVideoFrame(uri, safeMax)
+                uri.scheme == "file" -> {
+                    val path = File(uri.path ?: "").absolutePath
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(path, bounds)
+                    var sample = 1
+                    while ((bounds.outWidth / sample) > safeMax * 2 && (bounds.outHeight / sample) > safeMax * 2) {
+                        sample *= 2
+                    }
+                    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
                 }
+                uri.scheme == "content" -> decodeSampledStream(uri, safeMax)
                 else -> null
-            } ?: return Triple("", 0, "${maxDimension}px")
+            } ?: return Triple("", 0, "${safeMax}px")
 
             val ratio = minOf(
-                maxDimension.toFloat() / bitmap.width.coerceAtLeast(1),
-                maxDimension.toFloat() / bitmap.height.coerceAtLeast(1),
+                safeMax.toFloat() / bitmap.width.coerceAtLeast(1),
+                safeMax.toFloat() / bitmap.height.coerceAtLeast(1),
                 1f
             )
             val targetW = (bitmap.width * ratio).toInt().coerceAtLeast(32)
             val targetH = (bitmap.height * ratio).toInt().coerceAtLeast(32)
-            val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            val scaled = if (targetW != bitmap.width || targetH != bitmap.height) {
+                Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            } else {
+                bitmap
+            }
 
             val baos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(40, 95), baos)
+            if (scaled !== bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
             val bytes = baos.toByteArray()
             val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
             Triple(b64, bytes.size, "${targetW}x${targetH}")
@@ -2173,14 +2323,63 @@ class ByokAiAdapterLayer(
         }
     }
 
-    private fun extractVideoFrame(uri: Uri): Bitmap? {
+    private fun decodeSampledStream(uri: Uri, targetMax: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while ((bounds.outWidth / sample) > targetMax * 2 && (bounds.outHeight / sample) > targetMax * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        }.getOrNull()
+    }
+
+    private fun extractVideoFrame(uri: Uri, maxDimension: Int = 512): Bitmap? {
         return runCatching {
             val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(context, uri)
-            val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime
-            retriever.release()
-            frame
+            try {
+                retriever.setDataSource(context, uri)
+                val scaled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        1_000_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        maxDimension,
+                        maxDimension
+                    ) ?: retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        maxDimension,
+                        maxDimension
+                    )
+                } else {
+                    null
+                }
+                if (scaled != null) return@runCatching scaled
+                val raw = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                if (raw != null) {
+                    val longest = maxOf(raw.width, raw.height).coerceAtLeast(1)
+                    if (longest > maxDimension) {
+                        val s = maxDimension.toFloat() / longest.toFloat()
+                        val down = Bitmap.createScaledBitmap(
+                            raw,
+                            (raw.width * s).toInt().coerceAtLeast(32),
+                            (raw.height * s).toInt().coerceAtLeast(32),
+                            true
+                        )
+                        if (down !== raw && !raw.isRecycled) raw.recycle()
+                        down
+                    } else {
+                        raw
+                    }
+                } else {
+                    null
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
         }.getOrNull()
     }
 }

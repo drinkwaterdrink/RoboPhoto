@@ -213,6 +213,11 @@ class IncrementalScanCoordinator(
         pauseRequested.set(false)
         cancelRequested.set(false)
 
+        val scanInvocationStartMs = System.currentTimeMillis()
+        com.example.ui.components.RoboPerformanceMonitor.setUiState(
+            com.example.ui.components.RoboPerformanceMonitor.UiPerfState.SCANNING
+        )
+
         val existingCheckpoint = if (resumeFromCheckpoint) {
             dao.getScanCheckpointOnce()
         } else {
@@ -347,9 +352,11 @@ class IncrementalScanCoordinator(
 
                     when (decision) {
                         MediaScanDecision.NEW_ITEM -> {
-                            _scanProgress.value = _scanProgress.value.copy(
-                                phase = ScanPhase.THUMBNAIL_FINGERPRINT
-                            )
+                            if (_scanProgress.value.phase != ScanPhase.THUMBNAIL_FINGERPRINT) {
+                                _scanProgress.value = _scanProgress.value.copy(
+                                    phase = ScanPhase.THUMBNAIL_FINGERPRINT
+                                )
+                            }
                             val analyzed = scannerEngine.analyzeMediaFromMetadataInternal(
                                 context = appContext,
                                 metadata = metadata,
@@ -368,9 +375,11 @@ class IncrementalScanCoordinator(
                         }
                         MediaScanDecision.CHANGED_ITEM -> {
                             if (existing != null) {
-                                _scanProgress.value = _scanProgress.value.copy(
-                                    phase = ScanPhase.LOCAL_QUALITY_ANALYSIS
-                                )
+                                if (_scanProgress.value.phase != ScanPhase.LOCAL_QUALITY_ANALYSIS) {
+                                    _scanProgress.value = _scanProgress.value.copy(
+                                        phase = ScanPhase.LOCAL_QUALITY_ANALYSIS
+                                    )
+                                }
                                 com.example.ui.components.MediaThumbnailIdentityCache.evict(existing.stableIdentityKey)
                                 val reanalyzed = scannerEngine.analyzeMediaFromMetadataInternal(
                                     context = appContext,
@@ -476,6 +485,11 @@ class IncrementalScanCoordinator(
             lastProcessedOffset = totalDiscovered
         )
         emitAndPersist(completedProgress)
+        com.example.ui.components.RoboPerformanceMonitor.latestScanDurationMs =
+            (System.currentTimeMillis() - scanInvocationStartMs).coerceAtLeast(0L)
+        com.example.ui.components.RoboPerformanceMonitor.setUiState(
+            com.example.ui.components.RoboPerformanceMonitor.UiPerfState.IDLE
+        )
 
         LibraryScanSummary(
             photosAfterScanAndCluster = clustered,
