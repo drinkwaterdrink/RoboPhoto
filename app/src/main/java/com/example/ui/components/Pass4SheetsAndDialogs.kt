@@ -39,7 +39,7 @@ import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -869,7 +869,7 @@ fun UndoHistorySheet(
                                     modifier = Modifier.testTag("undo_history_item_$index")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Undo,
+                                        imageVector = Icons.AutoMirrored.Filled.Undo,
                                         contentDescription = "Undo ${record.description}",
                                         tint = ElectricBlue,
                                         modifier = Modifier.size(15.dp)

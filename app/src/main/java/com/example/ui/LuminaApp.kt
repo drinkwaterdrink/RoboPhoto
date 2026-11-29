@@ -17,16 +17,23 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,9 +55,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -108,7 +119,7 @@ fun LuminaApp(
 
     var showByokSheet by remember { mutableStateOf(false) }
     var showGoalPlannerSheet by remember { mutableStateOf(false) }
-    var showTwoStepDeleteDialog by remember { mutableStateOf(false) }
+    var pendingPermanentDeletePhotos by remember { mutableStateOf<List<PhotoEntity>?>(null) }
     var showUndoHistorySheet by remember { mutableStateOf(false) }
     var activeFlickerClusterId by remember { mutableStateOf<String?>(null) }
     var inspectedPhotoId by remember { mutableStateOf<Long?>(null) }
@@ -187,45 +198,22 @@ fun LuminaApp(
         )
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = ObsidianBg,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        topBar = {
-            Column {
-                StealthTopHeaderBar(
-                    uiState = uiState,
-                    isCompactMode = currentDestination == AppDestination.SWIPE_DECK,
-                    isReviewBinActive = currentDestination == AppDestination.TRASH_VAULT,
-                    onOpenReviewBin = { viewModel.navigateTo(AppDestination.TRASH_VAULT) },
-                    onOpenUndoHistory = { showUndoHistorySheet = true },
-                    onOpenSettings = { showByokSheet = true }
-                )
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+    ) {
+        val useNavRail = maxWidth >= 840.dp
 
-                AnimatedVisibility(
-                    visible = uiState.statusBannerMessage != null,
-                    enter = fadeIn(),
-                    exit = fadeOut()
-                ) {
-                    uiState.statusBannerMessage?.let { message ->
-                        StealthStatusBanner(
-                            message = message,
-                            isScanning = uiState.isScanning,
-                            hasUndo = uiState.lastUndoRecord != null,
-                            onUndo = { viewModel.undoLastTriage() },
-                            onDismiss = { viewModel.dismissBanner() }
-                        )
-                    }
-                }
-            }
-        },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 1.dp, color = CardBorderSlate)
-                NavigationBar(
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (useNavRail) {
+                NavigationRail(
                     containerColor = CharcoalSurface,
-                    tonalElevation = 0.dp
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
                 ) {
+                    Spacer(Modifier.height(12.dp))
                     primaryNavDestinations.forEach { destination ->
                         val selected = currentDestination == destination
                         val badgeCount = when (destination) {
@@ -235,8 +223,7 @@ fun LuminaApp(
                             AppDestination.AI_RULES -> 0
                             AppDestination.TRASH_VAULT -> uiState.vaultPhotos.size
                         }
-
-                        NavigationBarItem(
+                        NavigationRailItem(
                             selected = selected,
                             onClick = { viewModel.navigateTo(destination) },
                             icon = {
@@ -269,7 +256,7 @@ fun LuminaApp(
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                 )
                             },
-                            colors = NavigationBarItemDefaults.colors(
+                            colors = NavigationRailItemDefaults.colors(
                                 selectedIconColor = ElectricBlue,
                                 selectedTextColor = ElectricBlue,
                                 indicatorColor = ElectricBlue.copy(alpha = 0.14f),
@@ -280,58 +267,162 @@ fun LuminaApp(
                         )
                     }
                 }
+                VerticalDivider(thickness = 1.dp, color = CardBorderSlate)
             }
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            when (currentDestination) {
-                AppDestination.QUEUES -> {
-                    QueuesScreen(
-                        uiState = uiState,
-                        hasMediaPermission = hasMediaPerm,
-                        onRequestMediaPermissionAndScan = {
-                            if (hasMediaPerm) {
-                                viewModel.triggerLibraryRescan()
-                            } else {
-                                mediaPermissionLauncher.launch(requiredMediaPermissions)
-                            }
-                        },
-                        onLaunchPhotoPicker = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                            )
-                        },
-                        onPauseScan = viewModel::pauseLibraryScan,
-                        onResumeScan = viewModel::resumeLibraryScan,
-                        onCancelScan = viewModel::cancelLibraryScan,
-                        onOpenQueueInDeck = viewModel::openQueueInSwipeDeck,
-                        onQuickReviewCleanupBatch = { batch ->
-                            viewModel.openCustomReviewSet(batch.title, batch.photos)
-                        },
-                        onSelectCategory = viewModel::selectCategoryFilter,
-                        onSearchQueryChange = viewModel::updateSearchQuery,
-                        onInspectPhotoDetail = { inspectedPhotoId = it.id },
-                        onStartSprint = viewModel::startFiveMinuteSprint,
-                        onOpenGoalPlanner = { showGoalPlannerSheet = true },
-                        onOpenAiSuggestion = viewModel::openHomeSuggestionInReview,
-                        onPreviewNaturalCleanupPlan = viewModel::previewNaturalLanguageCleanupPlan,
-                        onOpenTrashVault = { viewModel.navigateTo(AppDestination.TRASH_VAULT) }
-                    )
-                }
 
-                AppDestination.SWIPE_DECK -> {
-                    SwipeDeckScreen(
-                        uiState = uiState,
-                        onSwipeTriage = { photo, status ->
-                            viewModel.swipeTriagePhoto(photo, status)
-                        },
-                        onSkipPhoto = { photo ->
-                            viewModel.skipPhotoInReview(photo)
-                        },
+            Scaffold(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                containerColor = ObsidianBg,
+                contentWindowInsets = if (useNavRail) {
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End)
+                } else {
+                    WindowInsets.safeDrawing
+                },
+                topBar = {
+                    Column {
+                        StealthTopHeaderBar(
+                            uiState = uiState,
+                            isCompactMode = currentDestination == AppDestination.SWIPE_DECK,
+                            isReviewBinActive = currentDestination == AppDestination.TRASH_VAULT,
+                            onOpenReviewBin = { viewModel.navigateTo(AppDestination.TRASH_VAULT) },
+                            onOpenUndoHistory = { showUndoHistorySheet = true },
+                            onOpenSettings = { showByokSheet = true }
+                        )
+
+                        AnimatedVisibility(
+                            visible = uiState.statusBannerMessage != null,
+                            enter = fadeIn(),
+                            exit = fadeOut()
+                        ) {
+                            uiState.statusBannerMessage?.let { message ->
+                                StealthStatusBanner(
+                                    message = message,
+                                    isScanning = uiState.isScanning,
+                                    hasUndo = uiState.lastUndoRecord != null,
+                                    onUndo = { viewModel.undoLastTriage() },
+                                    onDismiss = { viewModel.dismissBanner() }
+                                )
+                            }
+                        }
+                    }
+                },
+                bottomBar = {
+                    if (!useNavRail) {
+                        Column {
+                            HorizontalDivider(thickness = 1.dp, color = CardBorderSlate)
+                            NavigationBar(
+                                containerColor = CharcoalSurface,
+                                tonalElevation = 0.dp
+                            ) {
+                                primaryNavDestinations.forEach { destination ->
+                                    val selected = currentDestination == destination
+                                    val badgeCount = when (destination) {
+                                        AppDestination.QUEUES -> 0
+                                        AppDestination.SWIPE_DECK -> uiState.unreviewedCount
+                                        AppDestination.CLUSTERS -> uiState.duplicateClusters.size
+                                        AppDestination.AI_RULES -> 0
+                                        AppDestination.TRASH_VAULT -> uiState.vaultPhotos.size
+                                    }
+
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { viewModel.navigateTo(destination) },
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (badgeCount > 0) {
+                                                        Badge(
+                                                            containerColor = if (selected) ElectricBlue else ElevatedSlate,
+                                                            contentColor = TextPrimary
+                                                        ) {
+                                                            Text(badgeCount.toString())
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                val icon = when (destination) {
+                                                    AppDestination.QUEUES -> Icons.Filled.Home
+                                                    AppDestination.SWIPE_DECK -> Icons.Filled.Swipe
+                                                    AppDestination.CLUSTERS -> Icons.Filled.CollectionsBookmark
+                                                    AppDestination.AI_RULES -> Icons.Filled.AutoAwesome
+                                                    AppDestination.TRASH_VAULT -> Icons.Filled.DeleteOutline
+                                                }
+                                                Icon(imageVector = icon, contentDescription = destination.label)
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                text = destination.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = ElectricBlue,
+                                            selectedTextColor = ElectricBlue,
+                                            indicatorColor = ElectricBlue.copy(alpha = 0.14f),
+                                            unselectedIconColor = TextSecondary,
+                                            unselectedTextColor = TextSecondary
+                                        ),
+                                        modifier = Modifier.testTag("nav_tab_${destination.route}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    when (currentDestination) {
+                        AppDestination.QUEUES -> {
+                            QueuesScreen(
+                                uiState = uiState,
+                                hasMediaPermission = hasMediaPerm,
+                                onRequestMediaPermissionAndScan = {
+                                    if (hasMediaPerm) {
+                                        viewModel.triggerLibraryRescan()
+                                    } else {
+                                        mediaPermissionLauncher.launch(requiredMediaPermissions)
+                                    }
+                                },
+                                onLaunchPhotoPicker = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                    )
+                                },
+                                onPauseScan = viewModel::pauseLibraryScan,
+                                onResumeScan = viewModel::resumeLibraryScan,
+                                onCancelScan = viewModel::cancelLibraryScan,
+                                onOpenQueueInDeck = viewModel::openQueueInSwipeDeck,
+                                onQuickReviewCleanupBatch = { batch ->
+                                    viewModel.openCustomReviewSet(batch.title, batch.photos)
+                                },
+                                onSelectCategory = viewModel::selectCategoryFilter,
+                                onSearchQueryChange = viewModel::updateSearchQuery,
+                                onInspectPhotoDetail = { inspectedPhotoId = it.id },
+                                onStartSprint = viewModel::startFiveMinuteSprint,
+                                onOpenGoalPlanner = { showGoalPlannerSheet = true },
+                                onOpenAiSuggestion = viewModel::openHomeSuggestionInReview,
+                                onPreviewNaturalCleanupPlan = viewModel::previewNaturalLanguageCleanupPlan,
+                                onOpenTrashVault = { viewModel.navigateTo(AppDestination.TRASH_VAULT) }
+                            )
+                        }
+
+                        AppDestination.SWIPE_DECK -> {
+                            SwipeDeckScreen(
+                                uiState = uiState,
+                                onSwipeTriage = { photo, status ->
+                                    viewModel.swipeTriagePhoto(photo, status)
+                                },
+                                onSkipPhoto = { photo, deckIds ->
+                                    viewModel.skipPhotoInReview(photo, deckIds)
+                                },
                         onResetSkipped = {
                             viewModel.clearSkippedPhotos()
                         },
@@ -418,7 +509,22 @@ fun LuminaApp(
                                 viewModel.openCustomReviewSet(rule.title, eval.matchingPhotos)
                             }
                         },
-                        onInspectPhoto = { inspectedPhotoId = it.id }
+                        onInspectPhoto = { inspectedPhotoId = it.id },
+                        countUncheckedAiCandidates = { prompt, candidates ->
+                            viewModel.countUncheckedCandidatesForRule(prompt, candidates)
+                        },
+                        onIdentifyPromptWithAi = { prompt ->
+                            viewModel.requestPromptAiIdentification(prompt)
+                        },
+                        onIdentifyRuleWithAi = { rule ->
+                            viewModel.requestRuleAiIdentification(rule)
+                        },
+                        onCancelAiIdentification = {
+                            viewModel.cancelAutomationAiIdentification()
+                        },
+                        onOpenAiSettings = {
+                            showByokSheet = true
+                        }
                     )
                 }
 
@@ -426,12 +532,24 @@ fun LuminaApp(
                     VaultScreen(
                         uiState = uiState,
                         onRestorePhotos = { viewModel.restoreFromVault(it) },
-                        onRequestPermanentDeleteModal = { showTwoStepDeleteDialog = true },
+                        onRequestPermanentDeleteModal = { photosToDelete ->
+                            if (photosToDelete.isNotEmpty()) {
+                                pendingPermanentDeletePhotos = photosToDelete
+                            }
+                        },
+                        onRemoveUnremovableReferences = { failedItems ->
+                            viewModel.removeUnremovableBinReferences(failedItems)
+                        },
+                        onDismissDeletionResult = {
+                            viewModel.dismissLastDeletionResult()
+                        },
                         onInspectPhoto = { inspectedPhotoId = it.id }
                     )
                 }
             }
         }
+    }
+    }
     }
 
     if (showByokSheet) {
@@ -458,6 +576,9 @@ fun LuminaApp(
             onTestEmbeddingModel = { model, modelId, endpoint, apiKey ->
                 viewModel.testNanoGptEmbeddingModel(model, modelId, endpoint, apiKey)
             },
+            onTestEmbeddingConnection = { model, modelId, endpoint, apiKey ->
+                viewModel.testNanoGptEmbeddingConnection(model, modelId, endpoint, apiKey)
+            },
             onSaveConfig = { viewModel.updateAiAdapterConfig(it) },
             onRunBatchAiPass = { viewModel.requestBatchByokAiPass() },
             onClearEncryptedCache = { viewModel.clearEncryptedCache() },
@@ -478,8 +599,25 @@ fun LuminaApp(
     }
 
     uiState.activeNaturalCleanupPlan?.let { cleanupPlan ->
+        val evalForPlan = remember(cleanupPlan, uiState.allPhotos, uiState.libraryRevision) {
+            com.example.domain.rules.NaturalLanguageRuleEngine.evaluateRule(cleanupPlan.compiledRule, uiState.allPhotos)
+        }
+        val uninspectedAiCount = remember(evalForPlan, uiState.aiConfig, uiState.encryptedCacheEntries) {
+            viewModel.countUncheckedCandidatesForRule(cleanupPlan.rawPrompt, evalForPlan.unmatchedStructuralCandidates)
+        }
         NaturalLanguageCleanupPlanSheet(
             plan = cleanupPlan,
+            uninspectedAiCount = uninspectedAiCount,
+            isCloudVisionReady = uiState.cloudVisionReadiness.isReady,
+            cloudVisionStatusReason = uiState.cloudVisionReadiness.statusReason,
+            isAiRunning = uiState.automationAiProgress.isRunning,
+            onIdentifyWithAi = { plan ->
+                viewModel.requestPromptAiIdentification(plan.rawPrompt)
+            },
+            onOpenAiSettings = {
+                viewModel.dismissNaturalCleanupPlan()
+                showByokSheet = true
+            },
             onReviewCandidates = { plan ->
                 viewModel.reviewNaturalCleanupPlan(plan)
             },
@@ -505,16 +643,18 @@ fun LuminaApp(
         )
     }
 
-    if (showTwoStepDeleteDialog) {
-        TwoStepPermanentDeleteDialog(
-            vaultPhotos = uiState.vaultPhotos,
-            totalRecoverableBytes = uiState.vaultRecoverableBytes,
-            onConfirmPermanentDelete = {
-                viewModel.confirmTwoStepPermanentDelete(uiState.vaultPhotos)
-                showTwoStepDeleteDialog = false
-            },
-            onDismiss = { showTwoStepDeleteDialog = false }
-        )
+    pendingPermanentDeletePhotos?.let { selectedForDelete ->
+        if (selectedForDelete.isNotEmpty()) {
+            TwoStepPermanentDeleteDialog(
+                vaultPhotos = selectedForDelete,
+                totalRecoverableBytes = selectedForDelete.sumOf { it.fileSizeBytes },
+                onConfirmPermanentDelete = {
+                    viewModel.confirmTwoStepPermanentDelete(selectedForDelete)
+                    pendingPermanentDeletePhotos = null
+                },
+                onDismiss = { pendingPermanentDeletePhotos = null }
+            )
+        }
     }
 
     if (showUndoHistorySheet) {
@@ -617,87 +757,106 @@ private fun StealthTopHeaderBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Undo History icon button
+                    // Undo History icon button (48dp accessible touch target with 36dp circular glyph badge)
                     if (uiState.undoHistory.isNotEmpty()) {
                         IconButton(
                             onClick = onOpenUndoHistory,
                             modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(CharcoalSurface)
+                                .size(48.dp)
                                 .testTag("top_bar_undo_history_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.History,
-                                contentDescription = "Recent Decisions History",
-                                tint = ElectricBlue,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(CharcoalSurface)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.History,
+                                    contentDescription = "Recent Decisions History",
+                                    tint = ElectricBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 
-                    // Review Bin pill button
+                    // Review Bin pill button (48dp min accessible hit target)
                     val binCount = uiState.vaultPhotos.size
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isReviewBinActive) {
-                            ElectricBlue.copy(alpha = 0.18f)
-                        } else if (binCount > 0) {
-                            DestructiveRed.copy(alpha = 0.14f)
-                        } else {
-                            CharcoalSurface
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            when {
-                                isReviewBinActive -> ElectricBlue
-                                binCount > 0 -> DestructiveRed.copy(alpha = 0.45f)
-                                else -> CardBorderSlate
-                            }
-                        ),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .clickable(onClick = onOpenReviewBin)
+                            .padding(vertical = 4.dp)
                             .testTag("nav_tab_trash_vault")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isReviewBinActive) {
+                                ElectricBlue.copy(alpha = 0.18f)
+                            } else if (binCount > 0) {
+                                DestructiveRed.copy(alpha = 0.14f)
+                            } else {
+                                CharcoalSurface
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    isReviewBinActive -> ElectricBlue
+                                    binCount > 0 -> DestructiveRed.copy(alpha = 0.45f)
+                                    else -> CardBorderSlate
+                                }
+                            )
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.DeleteOutline,
-                                contentDescription = "Review Bin",
-                                tint = if (binCount > 0) DestructiveRed else TextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = if (binCount > 0) {
-                                    "Bin ($binCount)"
-                                } else {
-                                    "Bin"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (binCount > 0) TextPrimary else TextSecondary,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteOutline,
+                                    contentDescription = "Review Bin",
+                                    tint = if (binCount > 0) DestructiveRed else TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (binCount > 0) {
+                                        "Bin ($binCount)"
+                                    } else {
+                                        "Bin"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (binCount > 0) TextPrimary else TextSecondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
 
-                    // Settings / AI Hub icon button
+                    // Settings / AI Hub icon button (48dp accessible touch target)
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(CharcoalSurface)
+                            .size(48.dp)
                             .testTag("top_bar_byok_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Settings,
-                            contentDescription = "Settings & AI Profiles",
-                            tint = TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(CharcoalSurface)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = "Settings & AI Profiles",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -725,7 +884,7 @@ private fun StealthStatusBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -751,26 +910,31 @@ private fun StealthStatusBanner(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (hasUndo && !isScanning) {
-                    Text(
-                        text = "UNDO",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = KeepEmerald,
-                        fontWeight = FontWeight.Bold,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
                             .clickable(onClick = onUndo)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
                             .testTag("banner_undo_button")
-                    )
+                    ) {
+                        Text(
+                            text = "UNDO",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KeepEmerald,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "Dismiss",
                         tint = TextSecondary,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }

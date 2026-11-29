@@ -5,18 +5,29 @@ import com.example.data.local.PhotoCategory
 import com.example.data.local.PhotoEntity
 import com.example.data.local.ScreenshotSubType
 import com.example.data.local.TriageStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class RuleEvaluationPreview(
     val rule: CleanupRuleEntity,
     val matchedForCleanup: List<PhotoEntity>,
     val protectedByExclusions: List<Pair<PhotoEntity, String>>,
-    val totalRecoverableBytes: Long
+    val totalRecoverableBytes: Long,
+    val structuralCandidates: List<PhotoEntity> = emptyList()
 ) {
     val matchingPhotos: List<PhotoEntity>
         get() = matchedForCleanup
 
     val recoverableBytes: Long
         get() = totalRecoverableBytes
+
+    val unmatchedStructuralCandidates: List<PhotoEntity>
+        get() {
+            if (structuralCandidates.isEmpty()) return emptyList()
+            val matchedIds = matchedForCleanup.mapTo(HashSet(matchedForCleanup.size)) { it.id }
+            return structuralCandidates.filter { it.id !in matchedIds }
+        }
 }
 
 data class GoalCleanupTier(
@@ -37,22 +48,54 @@ data class GoalCleanupPlan(
 
 object NaturalLanguageRuleEngine {
 
+    private val GENERAL_PROMPT_STOPWORDS = setOf(
+        "find", "show", "me", "get", "list", "search", "look", "identify", "detect", "tag",
+        "delete", "deletion", "remove", "clean", "cleanup", "purge", "move", "stage", "bin",
+        "trash", "vault", "review", "suggest", "suggested", "keep", "protect", "never",
+        "all", "any", "every", "some", "bunch", "lot", "lots", "stuff", "things", "anything",
+        "everything", "nothing", "the", "a", "an", "of", "with", "without", "containing",
+        "contain", "contains", "that", "which", "who", "whom", "whose", "what", "where",
+        "have", "has", "had", "are", "is", "was", "were", "be", "been", "being", "do", "does",
+        "in", "on", "at", "by", "to", "from", "into", "about", "around", "over", "under",
+        "more", "less", "than", "older", "newer", "old", "new", "big", "large", "larger",
+        "bigger", "long", "longer", "short", "shorter", "days", "day", "weeks", "week",
+        "months", "month", "years", "year", "mb", "gb", "minute", "minutes", "min",
+        "second", "seconds", "sec", "photo", "photos", "picture", "pictures", "pic", "pics",
+        "image", "images", "item", "items", "file", "files", "media", "folder", "folders",
+        "only", "other", "others", "extra", "extras", "best", "shot", "shots", "can",
+        "could", "would", "should", "probably", "maybe", "please", "my", "your", "our",
+        "their", "these", "those", "this", "them", "they", "it", "its", "and", "or", "but",
+        "not", "no", "important", "taken", "captured", "saved", "stored"
+    )
+
     /**
      * Converts a natural-language cleanup instruction into a structured, executable CleanupRuleEntity.
-     * Supports commands like:
-     * - "Screenshots older than 90 days can be suggested for deletion unless they contain receipts, passwords, addresses, important conversations, or confirmation numbers."
-     * - "Show me duplicate cannabis plant photos from August"
-     * - "Find screenshots older than six months that don't contain anything important"
+     * Supports both structured rules ("Screenshots older than 90 days...") and arbitrary subject queries
+     * ("hose spigot", "find photos of brass hose spigots", etc.).
      */
     fun parseNaturalLanguageToRule(prompt: String): CleanupRuleEntity {
-        val lower = prompt.lowercase().trim()
+        val lower = prompt.lowercase(Locale.US).trim()
 
         // 1. Parse Age Threshold ("older than X days / months / weeks / year")
         var minAgeDays = 0
         val daysRegex = Regex("""older than\s+(\d+)\s*day""")
+        val weeksRegex = Regex("""older than\s+(\d+|one|two|three|four|six|eight)\s*week""")
         val monthsRegex = Regex("""older than\s+(\d+|six|three|two|one|nine|twelve)\s*month""")
+        val yearsRegex = Regex("""older than\s+(\d+|a|one|two|three)\s*year""")
         daysRegex.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
             minAgeDays = it
+        }
+        weeksRegex.find(lower)?.groupValues?.getOrNull(1)?.let { token ->
+            val weeks = when (token) {
+                "one" -> 1
+                "two" -> 2
+                "three" -> 3
+                "four" -> 4
+                "six" -> 6
+                "eight" -> 8
+                else -> token.toIntOrNull() ?: 2
+            }
+            minAgeDays = maxOf(minAgeDays, weeks * 7)
         }
         monthsRegex.find(lower)?.groupValues?.getOrNull(1)?.let { token ->
             val months = when (token) {
@@ -64,7 +107,16 @@ object NaturalLanguageRuleEngine {
                 "twelve" -> 12
                 else -> token.toIntOrNull() ?: 6
             }
-            minAgeDays = months * 30
+            minAgeDays = maxOf(minAgeDays, months * 30)
+        }
+        yearsRegex.find(lower)?.groupValues?.getOrNull(1)?.let { token ->
+            val years = when (token) {
+                "a", "one" -> 1
+                "two" -> 2
+                "three" -> 3
+                else -> token.toIntOrNull() ?: 1
+            }
+            minAgeDays = maxOf(minAgeDays, years * 365)
         }
         if (lower.contains("2023")) {
             minAgeDays = maxOf(minAgeDays, 365)
@@ -73,32 +125,42 @@ object NaturalLanguageRuleEngine {
             minAgeDays = 90
         }
 
-        // 2. Parse Target Categories
-        val categories = mutableSetOf<PhotoCategory>()
-        if (lower.contains("video") || lower.contains("clip") || lower.contains("recording")) {
-            categories += PhotoCategory.VIDEO
-        }
-        if (lower.contains("screenshot")) categories += PhotoCategory.SCREENSHOT
-        if (lower.contains("meme")) categories += PhotoCategory.MEME
-        if (lower.contains("blur") || lower.contains("out of focus") || lower.contains("shaky")) {
-            categories += PhotoCategory.BLURRY
-        }
-        if (lower.contains("plant") || lower.contains("cannabis") || lower.contains("botanical") || lower.contains("grow")) {
-            categories += PhotoCategory.PLANT
-        }
-        if (lower.contains("dog") || lower.contains("pet") || lower.contains("cat")) {
-            categories += PhotoCategory.PET
-        }
-        if (lower.contains("receipt") && !lower.contains("unless") && !lower.contains("exclud") && !lower.contains("without")) {
-            categories += PhotoCategory.RECEIPT
-        }
-
-        // 3. Parse Exclusions ("unless they contain ...", "excluding ...", "except ...", "don't contain ...", "aren't important", "don't need")
-        val excludedKeywords = mutableSetOf<String>()
+        // 2. Parse Exclusions first so category detection only reads positive clauses when needed
         val exclusionSplit = lower.split(
             "unless", "exclud", "except", "without", "don't contain", "do not contain",
             "aren't important", "are not important", "not important", "don't need", "do not need"
         )
+        val positiveClause = exclusionSplit.first()
+
+        // 3. Parse Target Categories (from positive clause so "except faces/receipts" doesn't restrict category)
+        val categories = mutableSetOf<PhotoCategory>()
+        if (positiveClause.contains("video") || positiveClause.contains("clip") || positiveClause.contains("recording")) {
+            categories += PhotoCategory.VIDEO
+        }
+        if (positiveClause.contains("screenshot") || positiveClause.contains("screencap")) {
+            categories += PhotoCategory.SCREENSHOT
+        }
+        if (positiveClause.contains("meme")) categories += PhotoCategory.MEME
+        if (positiveClause.contains("blur") || positiveClause.contains("out of focus") || positiveClause.contains("shaky")) {
+            categories += PhotoCategory.BLURRY
+        }
+        if (positiveClause.contains("plant") || positiveClause.contains("cannabis") || positiveClause.contains("botanical") || positiveClause.contains("grow")) {
+            categories += PhotoCategory.PLANT
+        }
+        if (positiveClause.contains("dog") || positiveClause.contains("pet") || positiveClause.contains("cat")) {
+            categories += PhotoCategory.PET
+        }
+        if (positiveClause.contains("document") || positiveClause.contains("pdf")) {
+            categories += PhotoCategory.DOCUMENT
+        }
+        if (positiveClause.contains("download")) {
+            categories += PhotoCategory.DOWNLOAD
+        }
+        if (positiveClause.contains("receipt")) {
+            categories += PhotoCategory.RECEIPT
+        }
+
+        val excludedKeywords = mutableSetOf<String>()
         if (exclusionSplit.size > 1) {
             val exclusionClause = exclusionSplit.drop(1).joinToString(" ")
             val candidateExclusions = listOf(
@@ -122,18 +184,9 @@ object NaturalLanguageRuleEngine {
             }
         }
 
-        // 4. Parse Required Semantic / Date Keywords
-        val requiredKeywords = mutableSetOf<String>()
-        if (lower.contains("august")) requiredKeywords += "august"
-        if (lower.contains("2023")) requiredKeywords += "2023"
-        if (lower.contains("cannabis") || lower.contains("plant")) requiredKeywords += "plant"
-        if (lower.contains("dog")) requiredKeywords += "dog"
-        if (lower.contains("outside") || lower.contains("outdoor")) requiredKeywords += "outside"
-        if (lower.contains("serial")) requiredKeywords += "serial"
-
-        // 5. Parse Duplicate / Sharpness / Size / Duration Flags
-        val onlyDuplicates = lower.contains("duplicate") || lower.contains("similar") || lower.contains("burst")
-        val maxSharpness = if (lower.contains("blur")) 45 else null
+        // 4. Parse Duplicate / Sharpness / Size / Duration Flags
+        val onlyDuplicates = positiveClause.contains("duplicate") || positiveClause.contains("similar") || positiveClause.contains("burst")
+        val maxSharpness = if (positiveClause.contains("blur")) 45 else null
 
         var minFileSizeBytes = 0L
         val mbRegex = Regex("""(?:over|larger than|bigger than|at least|>)\s*(\d+)\s*mb""")
@@ -160,6 +213,14 @@ object NaturalLanguageRuleEngine {
             maxDurationMs = secs * 1_000L
         }
 
+        // 5. Parse Required Semantic / Subject / Date Keywords strictly from positive clause
+        val requiredKeywords = extractRequiredKeywords(
+            positiveClause = positiveClause,
+            categories = categories,
+            onlyDuplicates = onlyDuplicates,
+            maxSharpness = maxSharpness
+        )
+
         // Build concise title
         val title = when {
             categories.contains(PhotoCategory.VIDEO) && minFileSizeBytes > 0L ->
@@ -175,7 +236,7 @@ object NaturalLanguageRuleEngine {
             categories.contains(PhotoCategory.BLURRY) ->
                 "Blurry & Defocused Captures"
             else ->
-                prompt.take(42).replaceFirstChar { it.uppercase() }
+                prompt.trim().take(42).replaceFirstChar { it.uppercase() }
         }
 
         return CleanupRuleEntity(
@@ -193,6 +254,102 @@ object NaturalLanguageRuleEngine {
             minDurationMs = minDurationMs,
             maxDurationMs = maxDurationMs
         )
+    }
+
+    private fun extractRequiredKeywords(
+        positiveClause: String,
+        categories: Set<PhotoCategory>,
+        onlyDuplicates: Boolean,
+        maxSharpness: Int?
+    ): Set<String> {
+        val requiredKeywords = linkedSetOf<String>()
+        if (positiveClause.contains("august")) requiredKeywords += "august"
+        if (positiveClause.contains("2023")) requiredKeywords += "2023"
+        if (positiveClause.contains("cannabis") || positiveClause.contains("plant")) requiredKeywords += "plant"
+        if (positiveClause.contains("dog")) requiredKeywords += "dog"
+        if (positiveClause.contains("outside") || positiveClause.contains("outdoor")) requiredKeywords += "outside"
+        if (positiveClause.contains("serial")) requiredKeywords += "serial"
+
+        val stripped = positiveClause
+            .replace(Regex("""older than\s+\S+\s*(?:days?|weeks?|months?|years?)"""), " ")
+            .replace(Regex("""(?:over|larger than|bigger than|at least|>)\s*\d+\s*(?:mb|gb)"""), " ")
+            .replace(Regex("""(?:longer than|shorter than|over|under|less than|at least|>|<)\s*\d+\s*(?:minutes?|mins?|seconds?|secs?)"""), " ")
+            .replace(Regex("""\bbest\s+shots?\b"""), " ")
+            .replace(Regex("""\breview\s+bin\b"""), " ")
+            .replace(Regex("""\bout\s+of\s+focus\b"""), " ")
+            .replace(Regex("""\bsuggested\s+for\s+deletion\b"""), " ")
+            .replace(Regex("""\bconfirmation\s+numbers?\b"""), " confirmation ")
+            .replace(Regex("""\bserial\s+numbers?\b"""), " serial ")
+
+        val categoryAbsorbedTokens = buildSet {
+            if (PhotoCategory.VIDEO in categories) {
+                addAll(listOf("video", "videos", "clip", "clips", "recording", "recordings"))
+            }
+            if (PhotoCategory.SCREENSHOT in categories) {
+                addAll(listOf("screenshot", "screenshots", "screencap", "screencaps"))
+            }
+            if (PhotoCategory.MEME in categories) {
+                addAll(listOf("meme", "memes"))
+            }
+            if (PhotoCategory.BLURRY in categories || maxSharpness != null) {
+                addAll(listOf("blur", "blurry", "blurred", "defocused", "shaky", "focus"))
+            }
+            if (PhotoCategory.PLANT in categories) {
+                addAll(listOf("plant", "plants", "cannabis", "botanical", "grow"))
+            }
+            if (PhotoCategory.PET in categories) {
+                addAll(listOf("pet", "pets"))
+            }
+            if (PhotoCategory.DOCUMENT in categories) {
+                addAll(listOf("document", "documents", "doc", "docs", "pdf", "pdfs"))
+            }
+            if (PhotoCategory.DOWNLOAD in categories) {
+                addAll(listOf("download", "downloads"))
+            }
+            if (PhotoCategory.RECEIPT in categories) {
+                addAll(listOf("receipt", "receipts"))
+            }
+            if (onlyDuplicates) {
+                addAll(listOf("duplicate", "duplicates", "similar", "burst", "bursts"))
+            }
+            if (positiveClause.contains("outside") || positiveClause.contains("outdoor")) {
+                addAll(listOf("outside", "outdoor", "outdoors"))
+            }
+        }
+
+        val rawTokens = stripped.split(Regex("""[\s,?!.;:()/"']+"""))
+        for (raw in rawTokens) {
+            val token = raw.trim { !it.isLetterOrDigit() }
+            if (token.length <= 1) continue
+            val isYear = token.length == 4 && token.toIntOrNull()?.let { it in 2010..2040 } == true
+            if (token.all { it.isDigit() } && !isYear) continue
+            if (token in GENERAL_PROMPT_STOPWORDS) continue
+            if (token in categoryAbsorbedTokens) continue
+            requiredKeywords += token
+        }
+
+        return requiredKeywords
+    }
+
+    internal fun matchesKeywordToken(searchableBlob: String, keyword: String): Boolean {
+        val kw = keyword.trim().lowercase(Locale.US)
+        if (kw.isEmpty()) return true
+        if (searchableBlob.contains(kw)) return true
+        if (kw == "outside" && searchableBlob.contains("outdoor")) return true
+        if (kw == "outdoor" && searchableBlob.contains("outside")) return true
+        if (kw.endsWith("ies") && kw.length >= 5) {
+            val singular = kw.dropLast(3) + "y"
+            if (searchableBlob.contains(singular)) return true
+        }
+        if (kw.endsWith("es") && kw.length >= 5) {
+            val singular = kw.dropLast(2)
+            if (searchableBlob.contains(singular)) return true
+        }
+        if (kw.endsWith("s") && !kw.endsWith("ss") && kw.length >= 4) {
+            val singular = kw.dropLast(1)
+            if (searchableBlob.contains(singular)) return true
+        }
+        return false
     }
 
     /**
@@ -220,6 +377,13 @@ object NaturalLanguageRuleEngine {
 
         val matched = mutableListOf<PhotoEntity>()
         val protectedList = mutableListOf<Pair<PhotoEntity, String>>()
+        val structuralCandidates = if (requiredKeywords.isNotEmpty()) mutableListOf<PhotoEntity>() else null
+
+        val dateFormatter = if (requiredKeywords.isNotEmpty()) {
+            SimpleDateFormat("MMMM yyyy", Locale.US)
+        } else {
+            null
+        }
 
         for (photo in activePhotos) {
             // 1. Category check
@@ -235,9 +399,20 @@ object NaturalLanguageRuleEngine {
             if (rule.minDurationMs > 0L && photo.durationMs < rule.minDurationMs) continue
             if (rule.maxDurationMs != null && photo.durationMs > rule.maxDurationMs) continue
 
-            // 4. Required keywords check
-            val searchableBlob = "${photo.title} ${photo.folderName} ${photo.ocrText} ${photo.aiDescription} ${photo.semanticTags}".lowercase()
-            if (requiredKeywords.isNotEmpty() && !requiredKeywords.all { kw -> searchableBlob.contains(kw) }) {
+            // 4. Required keywords check (track structural candidates before keyword gate)
+            val dateBlob = if (dateFormatter != null && photo.hasReliableCaptureDate) {
+                dateFormatter.format(Date(photo.capturedAtEpochMs?.takeIf { it > 0L } ?: photo.dateTakenEpochMs)).lowercase()
+            } else ""
+            val searchableBlob = "${photo.title} ${photo.folderName} ${photo.ocrText} ${photo.aiDescription} ${photo.semanticTags} $dateBlob".lowercase()
+
+            if (structuralCandidates != null &&
+                photo.triageStatusEnum != TriageStatus.FAVORITE_ARCHIVE &&
+                (!rule.onlyNonBestDuplicates || (photo.duplicateClusterId != null && !photo.isBestShotInCluster))
+            ) {
+                structuralCandidates += photo
+            }
+
+            if (requiredKeywords.isNotEmpty() && !requiredKeywords.all { kw -> matchesKeywordToken(searchableBlob, kw) }) {
                 continue
             }
 
@@ -250,14 +425,17 @@ object NaturalLanguageRuleEngine {
                 }
             }
 
-            // 6. Check Exclusion Clauses (receipts, passwords, addresses, important conversations, confirmation numbers)
+            // 6. Check Exclusion Clauses (receipts, passwords, addresses, important conversations, confirmation numbers, serial tags)
             val triggeredExclusion = excludedKeywords.firstOrNull { kw ->
                 searchableBlob.contains(kw) ||
-                    (kw == "receipt" && photo.screenshotSubTypeEnum == ScreenshotSubType.RECEIPT_INVOICE) ||
+                    ((kw == "receipt" || kw == "invoice") &&
+                        (photo.screenshotSubTypeEnum == ScreenshotSubType.RECEIPT_INVOICE || photo.categoryEnum == PhotoCategory.RECEIPT)) ||
                     (kw == "confirmation" && photo.screenshotSubTypeEnum == ScreenshotSubType.CONFIRMATION_NUMBER) ||
-                    (kw == "password" && photo.screenshotSubTypeEnum == ScreenshotSubType.PASSWORD_WIFI) ||
+                    ((kw == "password" || kw == "wifi") && photo.screenshotSubTypeEnum == ScreenshotSubType.PASSWORD_WIFI) ||
                     (kw == "conversation" && photo.screenshotSubTypeEnum == ScreenshotSubType.IMPORTANT_CONVERSATION) ||
-                    (kw == "address" && photo.screenshotSubTypeEnum == ScreenshotSubType.IMPORTANT_CONVERSATION)
+                    (kw == "address" && photo.screenshotSubTypeEnum == ScreenshotSubType.ADDRESS_MAP) ||
+                    (kw == "serial" && photo.screenshotSubTypeEnum == ScreenshotSubType.SERIAL_MODEL_TAG) ||
+                    (kw == "important" && (photo.sentimentalProtected || photo.screenshotSubTypeEnum.isImportantDefault || photo.categoryEnum == PhotoCategory.RECEIPT))
             }
 
             if (triggeredExclusion != null) {
@@ -278,13 +456,14 @@ object NaturalLanguageRuleEngine {
             rule = rule,
             matchedForCleanup = matched,
             protectedByExclusions = protectedList,
-            totalRecoverableBytes = recoverableBytes
+            totalRecoverableBytes = recoverableBytes,
+            structuralCandidates = structuralCandidates ?: emptyList()
         )
     }
 
     /**
      * Semantic & OCR Search across natural language queries:
-     * e.g., "pictures of my dog outside", "receipts from 2023", "grow room equipment", "photos containing serial numbers"
+     * e.g., "pictures of my dog outside", "receipts from 2023", "grow room equipment", "hose spigots"
      */
     fun semanticSearch(query: String, allPhotos: List<PhotoEntity>): List<PhotoEntity> {
         val clean = query.trim().lowercase()
@@ -294,11 +473,13 @@ object NaturalLanguageRuleEngine {
             "pictures", "photos", "images", "of", "my", "the", "show", "me", "find",
             "containing", "with", "from", "in", "that", "are", "all", "for"
         )
-        val tokens = clean.split(Regex("""\s+"""))
-            .map { it.trim() }
+        val tokens = clean.split(Regex("""[\s,?!.;:()]+"""))
+            .map { it.trim { ch -> !ch.isLetterOrDigit() } }
             .filter { it.length > 1 && it !in stopWords }
 
         if (tokens.isEmpty()) return allPhotos.filter { it.triageStatusEnum != TriageStatus.TRASH_VAULT }
+
+        val dateFormatter = SimpleDateFormat("MMMM yyyy", Locale.US)
 
         return allPhotos
             .filter { it.triageStatusEnum != TriageStatus.TRASH_VAULT }
@@ -311,12 +492,15 @@ object NaturalLanguageRuleEngine {
                     append(photo.ocrText.lowercase()).append(' ')
                     append(photo.aiDescription.lowercase()).append(' ')
                     append(photo.semanticTags.lowercase()).append(' ')
+                    if (photo.hasReliableCaptureDate) {
+                        val ts = photo.capturedAtEpochMs?.takeIf { it > 0L } ?: photo.dateTakenEpochMs
+                        append(dateFormatter.format(Date(ts)).lowercase()).append(' ')
+                    }
                     if (photo.duplicateClusterId != null) append("duplicate similar burst ")
                 }
 
                 val matchedTokens = tokens.count { token ->
-                    val stem = token.removeSuffix("s")
-                    haystack.contains(token) || (stem.length >= 3 && haystack.contains(stem))
+                    matchesKeywordToken(haystack, token)
                 }
                 if (matchedTokens > 0) {
                     photo to matchedTokens

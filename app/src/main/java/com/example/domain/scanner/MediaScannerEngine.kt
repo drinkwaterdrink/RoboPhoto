@@ -371,7 +371,7 @@ class MediaScannerEngine(
             if (existing.uriString in seenExistingUris) continue
             val uri = runCatching { Uri.parse(existing.uriString) }.getOrNull()
             val isLocalFile = uri?.scheme == "file"
-            if (isLocalFile && uri != null && !gateway.isSourceUriStillAccessible(uri)) {
+            if (isLocalFile && !gateway.isSourceUriStillAccessible(uri)) {
                 deletedFromSource += existing
                 MediaThumbnailIdentityCache.evict(existing.stableIdentityKey)
             } else {
@@ -748,6 +748,20 @@ class MediaScannerEngine(
             -1L
         }
 
+        val shouldQueueOcr = LocalOcrEngine.shouldRunOcrForItem(
+            isVideo = metadata.isVideo,
+            title = metadata.displayName,
+            folderName = metadata.folderName,
+            category = category,
+            width = width,
+            height = height
+        )
+        val hasVerifiedUnchangedOcr = existingToUpdate != null &&
+            existingToUpdate.dateModifiedEpochMs == metadata.dateModifiedEpochMs &&
+            existingToUpdate.fileSizeBytes == metadata.fileSizeBytes &&
+            (existingToUpdate.ocrStatus == com.example.data.local.OcrStatus.SUCCESS.name ||
+                existingToUpdate.ocrStatus == com.example.data.local.OcrStatus.NO_TEXT_FOUND.name)
+
         val built = PhotoEntity(
             id = existingToUpdate?.id ?: 0L,
             uriString = metadata.uri.toString(),
@@ -770,8 +784,12 @@ class MediaScannerEngine(
             clusterTitleOverride = existingToUpdate?.clusterTitleOverride ?: "",
             excludedClusterKeys = existingToUpdate?.excludedClusterKeys ?: "",
             category = category.name,
-            screenshotSubType = screenshotSubType.name,
-            ocrText = existingToUpdate?.ocrText ?: "",
+            screenshotSubType = if (hasVerifiedUnchangedOcr) {
+                existingToUpdate!!.screenshotSubType
+            } else {
+                screenshotSubType.name
+            },
+            ocrText = if (hasVerifiedUnchangedOcr) existingToUpdate!!.ocrText else "",
             aiDescription = if (metadata.isVideo) {
                 "Video in ${metadata.folderName} (${width}x${height})"
             } else {
@@ -808,7 +826,14 @@ class MediaScannerEngine(
             lshBand3 = lshBands.band3,
             userSelectedBestShot = existingToUpdate?.userSelectedBestShot ?: false,
             motionStabilityScore = motionStabilityScore,
-            analysisStageVersion = 2
+            analysisStageVersion = 2,
+            ocrAnalyzedAt = if (hasVerifiedUnchangedOcr) existingToUpdate!!.ocrAnalyzedAt else 0L,
+            ocrEngineVersion = if (hasVerifiedUnchangedOcr) existingToUpdate!!.ocrEngineVersion else "",
+            ocrStatus = when {
+                hasVerifiedUnchangedOcr -> existingToUpdate!!.ocrStatus
+                shouldQueueOcr -> com.example.data.local.OcrStatus.PENDING.name
+                else -> com.example.data.local.OcrStatus.NOT_NEEDED.name
+            }
         )
 
         if (videoMultiFrameAnalysis?.representativeBitmap != null) {

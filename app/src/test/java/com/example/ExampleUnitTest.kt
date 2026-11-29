@@ -602,4 +602,95 @@ class ExampleUnitTest {
         val selfSim = com.example.domain.ai.DualVectorIndexEngine.cosineSimilarity(visualVector, visualVector)
         assertTrue(selfSim > 0.99f)
     }
+
+    @Test
+    fun arbitrarySubjectAutomation_doesNotMatchUntaggedPhotosAndMatchesAiIdentifiedSubjects() {
+        val now = System.currentTimeMillis()
+        fun makePhoto(
+            id: Long,
+            title: String,
+            desc: String = "",
+            tags: String = "",
+            ocr: String = "",
+            triage: String = com.example.data.local.TriageStatus.UNREVIEWED.name
+        ) = PhotoEntity(
+            id = id,
+            uriString = "content://media/external/images/media/$id",
+            title = title,
+            folderName = "Camera",
+            dateTakenEpochMs = now - 86_400_000L * 5,
+            fileSizeBytes = 2_000_000L,
+            width = 4000,
+            height = 3000,
+            dHash = "1111222233334444",
+            pHash = "1111222233334444",
+            sharpnessScore = 88,
+            laplacianVariance = 250f,
+            exposureScore = 82,
+            framingScore = 84,
+            overallQualityScore = 86,
+            category = PhotoCategory.LANDSCAPE.name,
+            aiDescription = desc,
+            semanticTags = tags,
+            ocrText = ocr,
+            triageStatus = triage
+        )
+
+        val rule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("hose spigot")
+        assertTrue(rule.requiredKeywordsCsv.split(",").containsAll(listOf("hose", "spigot")))
+
+        val pluralRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("find photos of brass hose spigots")
+        assertTrue(pluralRule.requiredKeywordsCsv.split(",").containsAll(listOf("brass", "hose", "spigots")))
+
+        // Untagged library photos must NOT match "hose spigot"
+        val untaggedA = makePhoto(1L, "IMG_20250101_001.jpg")
+        val untaggedB = makePhoto(2L, "IMG_20250101_002.jpg")
+        val favoriteSpigot = makePhoto(
+            3L,
+            "IMG_20250101_003.jpg",
+            desc = "Brass hose spigot mounted on brick wall",
+            tags = "hose spigot, brass",
+            triage = com.example.data.local.TriageStatus.FAVORITE_ARCHIVE.name
+        )
+        val matchedSpigot = makePhoto(
+            4L,
+            "IMG_20250101_004.jpg",
+            desc = "Outdoor brass hose spigot with green garden hose attached",
+            tags = "brass, hose, spigot, outdoor"
+        )
+
+        // Before AI identification: 0 matches, 2 unmatched structural candidates (favorites excluded)
+        val beforeEval = NaturalLanguageRuleEngine.evaluateRule(rule, listOf(untaggedA, untaggedB, favoriteSpigot))
+        assertEquals(0, beforeEval.matchedForCleanup.size)
+        assertEquals(2, beforeEval.unmatchedStructuralCandidates.size)
+        assertEquals(1, beforeEval.protectedByExclusions.size)
+
+        // Cleanup plan honestly reports 0 candidates & requiresAiIdentification = true
+        val planBefore = AiWorkflowsAndUsageEngine.generateCleanupPlan("hose spigot", listOf(untaggedA, untaggedB))
+        assertTrue(planBefore.requiresAiIdentification)
+        assertEquals(0, planBefore.candidates.size)
+        assertEquals(2, planBefore.aiCandidateCount)
+
+        // After AI identification populates description & tags on item 4: ONLY item 4 matches (both singular and plural!)
+        val afterEvalSingular = NaturalLanguageRuleEngine.evaluateRule(rule, listOf(untaggedA, untaggedB, matchedSpigot))
+        assertEquals(listOf(4L), afterEvalSingular.matchedForCleanup.map { it.id })
+
+        val afterEvalPlural = NaturalLanguageRuleEngine.evaluateRule(pluralRule, listOf(untaggedA, untaggedB, matchedSpigot))
+        assertEquals(listOf(4L), afterEvalPlural.matchedForCleanup.map { it.id })
+
+        // Verify structured rules remain free of spurious required keywords
+        val burstRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("Keep burst best shot, move others to review bin")
+        assertTrue(burstRule.onlyNonBestDuplicates)
+        assertEquals("", burstRule.requiredKeywordsCsv)
+
+        val blurryRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("Blurry photos except faces and favorites")
+        assertEquals(45, blurryRule.maxSharpnessScore)
+        assertEquals("", blurryRule.requiredKeywordsCsv)
+
+        val docsRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("Documents older than 2 years")
+        assertEquals(730, docsRule.minAgeDays)
+        assertTrue(docsRule.targetCategoriesCsv.contains("DOCUMENT"))
+        assertEquals("", docsRule.requiredKeywordsCsv)
+    }
 }
+

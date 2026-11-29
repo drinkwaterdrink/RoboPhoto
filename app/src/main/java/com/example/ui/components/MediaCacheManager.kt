@@ -57,7 +57,7 @@ data class CacheStatsSnapshot(
     val hitRatePercent: Int
         get() {
             val total = hitCount + missCount
-            return if (total > 0) ((hitCount * 100f) / total.toFloat()).roundToInt() else 100
+            return if (total > 0) ((hitCount * 100f) / total.toFloat()).roundToInt() else 0
         }
 }
 
@@ -487,6 +487,8 @@ object MediaCacheManager : ComponentCallbacks2 {
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
     override fun onLowMemory() {
         lastTrimLevel = ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         trimEventsCount.incrementAndGet()

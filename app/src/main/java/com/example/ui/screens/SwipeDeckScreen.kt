@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +36,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.History
@@ -50,7 +53,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.ZoomIn
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -144,7 +146,7 @@ import kotlin.math.roundToInt
 fun SwipeDeckScreen(
     uiState: LuminaUiState,
     onSwipeTriage: (PhotoEntity, TriageStatus) -> Unit,
-    onSkipPhoto: (PhotoEntity) -> Unit,
+    onSkipPhoto: (PhotoEntity, List<Long>) -> Unit,
     onResetSkipped: () -> Unit,
     onSelectQueue: (String?) -> Unit,
     onClearCustomReviewSet: () -> Unit,
@@ -321,7 +323,8 @@ fun SwipeDeckScreen(
                     IconButton(
                         onClick = { showQueueFilterRow = !showQueueFilterRow },
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(48.dp)
+                            .padding(4.dp)
                             .clip(CircleShape)
                             .background(
                                 if (showQueueFilterRow || activeQueue != null || uiState.customReviewSetTitle != null) {
@@ -348,14 +351,15 @@ fun SwipeDeckScreen(
                                 onUndoLast()
                             },
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(48.dp)
+                                .padding(4.dp)
                                 .clip(CircleShape)
                                 .background(ElectricBlue.copy(alpha = 0.16f))
                                 .border(1.dp, ElectricBlue.copy(alpha = 0.45f), CircleShape)
                                 .testTag("undo_last_swipe_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Undo,
+                                imageVector = Icons.AutoMirrored.Filled.Undo,
                                 contentDescription = "Undo last decision",
                                 tint = ElectricBlue,
                                 modifier = Modifier.size(18.dp)
@@ -366,7 +370,8 @@ fun SwipeDeckScreen(
                     IconButton(
                         onClick = onOpenUndoHistory,
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(48.dp)
+                            .padding(4.dp)
                             .clip(CircleShape)
                             .background(CharcoalSurface)
                             .border(1.dp, CardBorderSlate, CircleShape)
@@ -386,7 +391,8 @@ fun SwipeDeckScreen(
                         IconButton(
                             onClick = { onInspectPhotoDetail(topPhoto) },
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(48.dp)
+                                .padding(4.dp)
                                 .clip(CircleShape)
                                 .background(CharcoalSurface)
                                 .border(1.dp, CardBorderSlate, CircleShape)
@@ -500,10 +506,28 @@ fun SwipeDeckScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         SectionEmptyStateCard(
-                            title = "Cleanup Complete ✓",
+                            title = if (activeQueue != null || uiState.customReviewSetTitle != null) {
+                                "Queue Complete ✓"
+                            } else {
+                                "Cleanup Complete ✓"
+                            },
                             message = "${uiState.sessionReviewedCount} reviewed • ${uiState.sessionKeptCount} kept • ${uiState.sessionMovedToBinCount} moved to Review Bin (${LuminaViewModel.formatBytes(uiState.vaultRecoverableBytes)} ready to recover).",
                             icon = Icons.Filled.DoneAll
                         )
+
+                        if ((activeQueue != null || uiState.customReviewSetTitle != null) && uiState.unreviewedCount > 0) {
+                            RoboPrimaryButton(
+                                text = "Review Remaining Library (${uiState.unreviewedCount})",
+                                icon = Icons.Filled.Refresh,
+                                onClick = {
+                                    onClearCustomReviewSet()
+                                    onSelectQueue(null)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("empty_deck_review_remaining_button")
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -562,7 +586,7 @@ fun SwipeDeckScreen(
                     if (isCommittingExit) return
                     isCommittingExit = true
                     RoboHaptics.explicitAction(haptic)
-                    val targetX = if (targetStatus == TriageStatus.KEEP) {
+                    val targetX = if (targetStatus == TriageStatus.KEEP || targetStatus == TriageStatus.FAVORITE_ARCHIVE) {
                         cardWidthPx * 1.25f
                     } else {
                         -cardWidthPx * 1.25f
@@ -819,11 +843,12 @@ fun SwipeDeckScreen(
                                             color = ObsidianBg.copy(alpha = 0.84f),
                                             border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.55f)),
                                             modifier = Modifier
+                                                .defaultMinSize(minHeight = 38.dp)
                                                 .clickable { onOpenFlickerCompare(topPhotoCluster) }
                                                 .testTag("swipe_card_compare_button")
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
@@ -849,11 +874,12 @@ fun SwipeDeckScreen(
                                             color = ObsidianBg.copy(alpha = 0.84f),
                                             border = BorderStroke(1.dp, CardBorderSlate),
                                             modifier = Modifier
+                                                .defaultMinSize(minHeight = 38.dp)
                                                 .clickable { fullscreenViewerOpen = true }
                                                 .testTag("swipe_card_zoom_button")
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
@@ -1023,17 +1049,20 @@ fun SwipeDeckScreen(
                                             SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.US)
                                                 .format(Date(topPhoto.dateTakenEpochMs))
                                         }
-                                        val currentIdx = uiState.sessionReviewedCount + 1
-                                        val totalInSession = (uiState.sessionReviewedCount + deckPhotos.size).coerceAtLeast(1)
+                                        val queueContextLabel = uiState.customReviewSetTitle
+                                            ?: activeQueue?.title
+                                            ?: "Why RoboPhoto flagged this"
                                         Column(
                                             modifier = Modifier.weight(1f),
                                             verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
                                             Text(
-                                                text = "$currentIdx / $totalInSession  •  Why RoboPhoto flagged this",
+                                                text = "$queueContextLabel  •  ${deckPhotos.size} remaining",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = ElectricBlue,
-                                                fontWeight = FontWeight.Bold
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = conciseFlagSummary,
@@ -1059,18 +1088,24 @@ fun SwipeDeckScreen(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             IconButton(
-                                                onClick = { triggerAnimatedDecision(TriageStatus.KEEP) },
+                                                onClick = { triggerAnimatedDecision(TriageStatus.FAVORITE_ARCHIVE) },
                                                 modifier = Modifier
-                                                    .size(34.dp)
+                                                    .size(48.dp)
+                                                    .padding(4.dp)
                                                     .clip(CircleShape)
                                                     .background(ElevatedSlate.copy(alpha = 0.88f))
-                                                    .border(1.dp, CardBorderSlate, CircleShape)
+                                                    .border(1.dp, SpineViolet.copy(alpha = 0.55f), CircleShape)
+                                                    .testTag("swipe_card_favorite_button")
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Filled.FavoriteBorder,
-                                                    contentDescription = "Favorite / Keep",
-                                                    tint = TextPrimary,
-                                                    modifier = Modifier.size(16.dp)
+                                                    imageVector = if (topPhoto.triageStatusEnum == TriageStatus.FAVORITE_ARCHIVE) {
+                                                        Icons.Filled.Favorite
+                                                    } else {
+                                                        Icons.Filled.FavoriteBorder
+                                                    },
+                                                    contentDescription = "Save to Favorites",
+                                                    tint = SpineViolet,
+                                                    modifier = Modifier.size(17.dp)
                                                 )
                                             }
 
@@ -1079,11 +1114,12 @@ fun SwipeDeckScreen(
                                                 color = ElevatedSlate.copy(alpha = 0.90f),
                                                 border = BorderStroke(1.dp, CardBorderSlate),
                                                 modifier = Modifier
+                                                    .defaultMinSize(minHeight = 40.dp)
                                                     .clickable { onInspectPhotoDetail(topPhoto) }
                                                     .testTag("swipe_card_robolab_details_chip")
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -1091,7 +1127,7 @@ fun SwipeDeckScreen(
                                                         imageVector = Icons.Filled.Info,
                                                         contentDescription = null,
                                                         tint = TextSecondary,
-                                                        modifier = Modifier.size(13.dp)
+                                                        modifier = Modifier.size(14.dp)
                                                     )
                                                     Text(
                                                         text = "Details",
@@ -1190,7 +1226,7 @@ fun SwipeDeckScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier
                                     .clickable { onInspectPhotoDetail(topPhoto) }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
                             )
                         }
                     }
@@ -1237,7 +1273,7 @@ fun SwipeDeckScreen(
                     OutlinedButton(
                         onClick = {
                             RoboHaptics.swipeThresholdTick(haptic)
-                            onSkipPhoto(topPhoto)
+                            onSkipPhoto(topPhoto, baseDeckPhotos.map { it.id })
                         },
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, CardBorderSlate),
@@ -1309,7 +1345,7 @@ fun SwipeDeckScreen(
                 onSwipeTriage(photo, TriageStatus.TRASH_VAULT)
             },
             onSkip = { photo ->
-                onSkipPhoto(photo)
+                onSkipPhoto(photo, baseDeckPhotos.map { it.id })
             },
             remainingCount = deckPhotos.size
         )

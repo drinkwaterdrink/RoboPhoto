@@ -115,7 +115,9 @@ data class NaturalLanguageCleanupPlan(
     val candidatePhotos: List<PhotoEntity>,
     val candidateBytes: Long,
     val protectedBreakdown: ProtectedSafetyBreakdown,
-    val isInspectionSearchOnly: Boolean = false
+    val isInspectionSearchOnly: Boolean = false,
+    val requiresAiIdentification: Boolean = false,
+    val aiCandidateCount: Int = 0
 ) {
     val rawPrompt: String
         get() = prompt
@@ -474,7 +476,9 @@ object AiWorkflowsAndUsageEngine {
                 favoritesCount = favorites,
                 otherProtectedCount = otherProtected
             ),
-            isInspectionSearchOnly = false
+            isInspectionSearchOnly = false,
+            requiresAiIdentification = compiledRule.requiredKeywordsCsv.isNotBlank(),
+            aiCandidateCount = eval.unmatchedStructuralCandidates.size
         )
     }
 

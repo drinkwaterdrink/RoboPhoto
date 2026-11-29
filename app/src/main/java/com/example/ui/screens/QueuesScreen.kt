@@ -91,6 +91,7 @@ import com.example.data.local.PhotoCategory
 import com.example.data.local.PhotoEntity
 import com.example.data.local.TriageStatus
 import com.example.domain.ai.AiHomeSuggestion
+import com.example.domain.rules.NaturalLanguageRuleEngine
 import com.example.domain.scanner.ScanProgress
 import com.example.ui.components.PhotoThumbnailView
 import com.example.ui.components.SectionEmptyStateCard
@@ -163,17 +164,15 @@ fun QueuesScreen(
         uiState.selectedCategoryFilter,
         uiState.searchQuery
     ) {
-        uiState.activePhotos.filter { photo ->
-            val matchesCategory = uiState.selectedCategoryFilter == null ||
-                photo.categoryEnum == uiState.selectedCategoryFilter
-            val q = uiState.searchQuery.trim().lowercase()
-            val matchesQuery = q.isEmpty() ||
-                photo.title.lowercase().contains(q) ||
-                photo.flaggedReason.lowercase().contains(q) ||
-                photo.ocrSnippet.lowercase().contains(q) ||
-                photo.semanticLabels.lowercase().contains(q) ||
-                photo.categoryEnum.displayName.lowercase().contains(q)
-            matchesCategory && matchesQuery
+        val byCategory = if (uiState.selectedCategoryFilter == null) {
+            uiState.activePhotos
+        } else {
+            uiState.activePhotos.filter { it.categoryEnum == uiState.selectedCategoryFilter }
+        }
+        if (uiState.searchQuery.isBlank()) {
+            byCategory
+        } else {
+            NaturalLanguageRuleEngine.semanticSearch(uiState.searchQuery, byCategory)
         }
     }
 
@@ -399,8 +398,8 @@ private fun buildHomeCleanupGroups(
             !it.isBestShotInCluster &&
             it.clusterTypeEnum == MediaClusterType.EXACT_DUPLICATE
     }
-    val allDups = unreviewed.filter { it.duplicateClusterId != null && !it.isBestShotInCluster }
-    val duplicatesList = if (exactDups.isNotEmpty()) exactDups else allDups
+    // Keep Duplicates (exact) and Similar Photos (near-duplicate/burst/video) strictly disjoint
+    val duplicatesList = exactDups
 
     val screenshotsList = unreviewed.filter {
         (it.categoryEnum == PhotoCategory.SCREENSHOT || it.categoryEnum == PhotoCategory.MEME) &&
@@ -409,7 +408,7 @@ private fun buildHomeCleanupGroups(
 
     val similarList = unreviewed.filter {
         it.duplicateClusterId != null && !it.isBestShotInCluster && it !in exactDups
-    }.ifEmpty { allDups }
+    }
 
     val blurryList = unreviewed.filter {
         !it.isVideo && (it.categoryEnum == PhotoCategory.BLURRY || it.sharpnessScore < 42)
@@ -532,7 +531,8 @@ private fun HomeCleanupHeroCard(
     val formattedCount = remember(readyToReviewCount) {
         NumberFormat.getIntegerInstance(Locale.US).format(readyToReviewCount)
     }
-    val placesOrFoldersCount = folderCount.coerceAtLeast(1)
+    val hasIndexedLibrary = (photoCount + videoCount) > 0
+    val placesOrFoldersCount = folderCount.coerceAtLeast(0)
     val peopleCount = peoplePhotoCount
 
     RoboCard(
@@ -601,24 +601,44 @@ private fun HomeCleanupHeroCard(
                 }
             }
 
-            // 4-Column Library Stat Strip from Concept Image: Photos | Videos | Places | People
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = ObsidianBg.copy(alpha = 0.55f),
-                border = BorderStroke(1.dp, CardBorderSlate.copy(alpha = 0.7f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp, horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
+            // 4-Column Library Stat Strip: Photos | Videos | Places | People (shown accurately once indexed)
+            if (hasIndexedLibrary) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ObsidianBg.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, CardBorderSlate.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(photoCount), label = "Photos")
-                    HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(videoCount), label = "Videos")
-                    HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(placesOrFoldersCount), label = "Places")
-                    HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(peopleCount), label = "People")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp, horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(photoCount), label = "Photos")
+                        HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(videoCount), label = "Videos")
+                        HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(placesOrFoldersCount), label = "Places")
+                        HeroStatColumn(value = NumberFormat.getIntegerInstance(Locale.US).format(peopleCount), label = "People")
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ObsidianBg.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, CardBorderSlate.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (hasMediaPermission) {
+                            "Tap Scan Library below to index your device photos and videos, or pick specific items from Photos."
+                        } else {
+                            "Grant gallery access to scan your phone locally, or pick individual items with Add from Photos."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
                 }
             }
 
@@ -679,12 +699,25 @@ private fun HomeCleanupHeroCard(
                 }
             }
 
-            // Primary CTA: [ Start Cleanup ]
+            // Primary CTA: contextual action so the primary button is always meaningful
+            val heroCtaLabel = when {
+                readyToReviewCount > 0 -> "Start Cleanup"
+                vaultCount > 0 -> "Open Review Bin ($vaultCount)"
+                !hasIndexedLibrary -> if (hasMediaPermission) "Scan Library to Begin" else "Grant & Scan Library"
+                else -> "Start Cleanup"
+            }
+            val heroCtaAction: () -> Unit = when {
+                readyToReviewCount > 0 -> onStartCleanup
+                vaultCount > 0 -> onOpenReviewBin
+                !hasIndexedLibrary -> onScanLibrary
+                else -> onStartCleanup
+            }
+            val heroCtaEnabled = readyToReviewCount > 0 || vaultCount > 0 || !hasIndexedLibrary
             RoboPrimaryButton(
-                text = "Start Cleanup",
-                icon = Icons.Filled.PlayArrow,
-                onClick = onStartCleanup,
-                enabled = readyToReviewCount > 0,
+                text = heroCtaLabel,
+                icon = if (vaultCount > 0 && readyToReviewCount == 0) Icons.Filled.DeleteOutline else Icons.Filled.PlayArrow,
+                onClick = heroCtaAction,
+                enabled = heroCtaEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("hero_start_cleanup_button")

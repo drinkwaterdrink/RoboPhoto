@@ -1,10 +1,15 @@
 package com.example.data.security
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -129,8 +134,17 @@ class EncryptedMediaCache(private val context: Context) {
         return cipher.doFinal(cipherText)
     }
 
+    private fun tempCacheFile(): File {
+        val parent = cacheFile.parentFile ?: context.filesDir
+        return File(parent, "$VAULT_FILE_NAME.tmp")
+    }
+
     private fun loadFromDiskSync() {
         try {
+            val strayTemp = tempCacheFile()
+            if (strayTemp.exists()) {
+                strayTemp.delete()
+            }
             if (!cacheFile.exists()) return
             val encrypted = cacheFile.readBytes()
             if (encrypted.size <= 13) return
@@ -148,6 +162,7 @@ class EncryptedMediaCache(private val context: Context) {
 
     private suspend fun persistToDisk() = withContext(Dispatchers.IO) {
         mutex.withLock {
+            val tempFile = tempCacheFile()
             try {
                 val json = JSONObject()
                 for ((k, v) in memoryCache.entries) {
@@ -155,9 +170,40 @@ class EncryptedMediaCache(private val context: Context) {
                 }
                 val plainBytes = json.toString().toByteArray(Charsets.UTF_8)
                 val encrypted = encryptBytes(plainBytes)
-                cacheFile.writeBytes(encrypted)
+
+                tempFile.parentFile?.mkdirs()
+                FileOutputStream(tempFile).use { fos ->
+                    fos.write(encrypted)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        Files.move(
+                            tempFile.toPath(),
+                            cacheFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(
+                            tempFile.toPath(),
+                            cacheFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                    }
+                } else {
+                    if (!tempFile.renameTo(cacheFile)) {
+                        tempFile.copyTo(cacheFile, overwrite = true)
+                    }
+                }
             } catch (_: Exception) {
-                // Ignore IO error if storage is full
+                // Ignore IO error if storage is full; existing cacheFile stays intact
+            } finally {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
             }
         }
     }
@@ -204,7 +250,7 @@ class EncryptedMediaCache(private val context: Context) {
 
     fun hitRatePercent(): Int {
         val total = cacheHits + cacheMisses
-        return if (total == 0) 96 else ((cacheHits * 100f) / total).toInt().coerceIn(0, 100)
+        return if (total == 0) 0 else ((cacheHits * 100f) / total).toInt().coerceIn(0, 100)
     }
 
     companion object {

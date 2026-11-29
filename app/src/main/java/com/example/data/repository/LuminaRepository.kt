@@ -19,6 +19,7 @@ import com.example.domain.scanner.DeletionResult
 import com.example.domain.scanner.FailedDeletionItem
 import com.example.domain.scanner.IdentityVerificationResult
 import com.example.domain.scanner.IncrementalScanCoordinator
+import com.example.domain.scanner.LocalOcrEngine
 import com.example.domain.scanner.MediaDeletionCoordinator
 import com.example.domain.scanner.MediaIdentityVerifier
 import com.example.domain.scanner.MediaScannerEngine
@@ -36,7 +37,8 @@ class LuminaRepository(
     val scannerEngine: MediaScannerEngine,
     val aiAdapterLayer: ByokAiAdapterLayer,
     val identityVerifier: MediaIdentityVerifier = MediaIdentityVerifier(dao),
-    deletionGateway: SourceMediaDeletionGateway = AndroidSourceMediaDeletionGateway(appContext)
+    deletionGateway: SourceMediaDeletionGateway = AndroidSourceMediaDeletionGateway(appContext),
+    val localOcrEngine: LocalOcrEngine = LocalOcrEngine()
 ) {
     val deletionCoordinator: MediaDeletionCoordinator = MediaDeletionCoordinator(
         dao = dao,
@@ -129,6 +131,38 @@ class LuminaRepository(
     }
 
     /**
+     * Runs bounded on-device ML Kit OCR across pending screenshots, receipts, and documents,
+     * persisting recognized text and refined sub-classification via `(id, uriString)` verified SQL update.
+     */
+    suspend fun runPendingLocalOcrPass(limit: Int = 24): Int {
+        val candidates = dao.getPendingOcrCandidates(limit)
+        if (candidates.isEmpty()) return 0
+
+        var processedCount = 0
+        for (candidate in candidates) {
+            val verification = identityVerifier.verifyPhotoIdentity(candidate, "local_ocr_pass")
+            if (verification !is IdentityVerificationResult.Verified) continue
+            val current = verification.currentDbPhoto
+            val result = localOcrEngine.analyzePhotoUri(appContext, current)
+            val rows = dao.updateOcrResultVerified(
+                photoId = current.id,
+                expectedUri = current.uriString,
+                ocrText = result.recognizedText,
+                ocrAnalyzedAt = result.analyzedAtEpochMs,
+                ocrEngineVersion = result.engineVersion,
+                ocrStatus = result.status.name,
+                category = result.refinedCategory?.name ?: current.category,
+                screenshotSubType = result.refinedScreenshotSubType?.name ?: current.screenshotSubType,
+                junkConfidence = result.refinedJunkConfidence ?: current.junkConfidence,
+                junkReason = result.refinedJunkReason ?: current.junkReason,
+                sentimentalProtected = result.isImportantProtected || current.sentimentalProtected
+            )
+            if (rows > 0) processedCount++
+        }
+        return processedCount
+    }
+
+    /**
      * Verifies both `photo.id` and `photo.uriString` (plus revision metadata) against the database row
      * before updating triage status.
      *
@@ -190,7 +224,8 @@ class LuminaRepository(
         systemDialogConfirmedOk: Boolean,
         partialDirectDeletedCount: Int,
         partialDirectFreedBytes: Long,
-        preFailedItems: List<FailedDeletionItem>
+        preFailedItems: List<FailedDeletionItem>,
+        partialDirectDeletedPhotoIds: Set<Long> = emptySet()
     ): DeletionResult {
         return deletionCoordinator.finalizeAfterSystemConfirmation(
             totalRequestedCount = totalRequestedCount,
@@ -198,8 +233,17 @@ class LuminaRepository(
             systemDialogConfirmedOk = systemDialogConfirmedOk,
             partialDirectDeletedCount = partialDirectDeletedCount,
             partialDirectFreedBytes = partialDirectFreedBytes,
-            preFailedItems = preFailedItems
+            preFailedItems = preFailedItems,
+            partialDirectDeletedPhotoIds = partialDirectDeletedPhotoIds
         )
+    }
+
+    /**
+     * Removes unremovable read-only Photo Picker references or missing sources from Review Bin index
+     * without misreporting device storage freed.
+     */
+    suspend fun removeUnremovableReferencesFromBin(photos: List<PhotoEntity>): DeletionResult {
+        return deletionCoordinator.removeUnremovableReferencesFromBin(photos)
     }
 
     /**
@@ -224,7 +268,8 @@ class LuminaRepository(
                     confirmedDeletedCount = outcome.partialDirectDeletedCount,
                     failedCount = allFailures.size,
                     confirmedFreedBytes = outcome.partialDirectFreedBytes,
-                    failedItems = allFailures
+                    failedItems = allFailures,
+                    confirmedDeletedPhotoIds = outcome.partialDirectDeletedPhotoIds
                 )
             }
         }
@@ -413,6 +458,162 @@ class LuminaRepository(
         return count
     }
 
+    suspend fun identifyPhotosForRuleSubject(
+        rule: com.example.data.local.CleanupRuleEntity,
+        structuralCandidates: List<PhotoEntity>,
+        maxBatchSize: Int = 40,
+        knownCatalogModels: List<com.example.domain.ai.DiscoveredAiModel> = emptyList(),
+        onProgress: (processed: Int, total: Int, matchedCount: Int) -> Unit = { _, _, _ -> }
+    ): RuleAiIdentificationOutcome {
+        val cleanPrompt = rule.rawNaturalPrompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            return RuleAiIdentificationOutcome(
+                status = RuleAiIdentificationStatus.NO_CANDIDATES,
+                statusMessage = "Enter a subject or prompt to identify photos."
+            )
+        }
+
+        val config = aiAdapterLayer.loadConfig()
+        val readiness = aiAdapterLayer.evaluateCloudVisionReadiness(config, knownCatalogModels)
+        if (readiness.isLocalOnlyMode) {
+            return RuleAiIdentificationOutcome(
+                status = RuleAiIdentificationStatus.LOCAL_ONLY_MODE,
+                statusMessage = readiness.statusReason
+            )
+        }
+        if (!readiness.hasApiKey) {
+            return RuleAiIdentificationOutcome(
+                status = RuleAiIdentificationStatus.NEEDS_API_KEY,
+                statusMessage = readiness.statusReason
+            )
+        }
+        if (!readiness.supportsVision) {
+            return RuleAiIdentificationOutcome(
+                status = RuleAiIdentificationStatus.VISION_NOT_SUPPORTED,
+                statusMessage = readiness.statusReason
+            )
+        }
+
+        val unchecked = filterUncheckedRuleCandidates(cleanPrompt, structuralCandidates)
+        if (unchecked.isEmpty()) {
+            return RuleAiIdentificationOutcome(
+                status = RuleAiIdentificationStatus.NO_CANDIDATES,
+                statusMessage = "All candidate items have already been AI-checked for \"$cleanPrompt\"."
+            )
+        }
+
+        val batch = unchecked.take(maxBatchSize)
+        val remainingAfterBatch = (unchecked.size - batch.size).coerceAtLeast(0)
+        var inspectedCount = 0
+        var matchedCount = 0
+        var failedCount = 0
+        var lastErrorNote: String? = null
+
+        for ((index, candidate) in batch.withIndex()) {
+            kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.let { job ->
+                if (!job.isActive) break
+            }
+            val verification = identityVerifier.verifyPhotoIdentity(candidate, "automation_ai_identify")
+            if (verification !is IdentityVerificationResult.Verified) {
+                onProgress(index + 1, batch.size, matchedCount)
+                continue
+            }
+            val dbPhoto = verification.currentDbPhoto
+            val result = aiAdapterLayer.inspectPhotoWithPolicies(
+                photo = dbPhoto,
+                requestType = "AUTOMATION_AI_IDENTIFY",
+                knownCatalogModels = knownCatalogModels,
+                focusQuery = cleanPrompt
+            )
+            dao.insertAiAuditLog(result.auditLog)
+
+            val succeeded = result.auditLog.requestSucceeded
+            if (succeeded) {
+                val recheck = dao.getVerifiedPhoto(dbPhoto.id, dbPhoto.uriString)
+                if (recheck != null) {
+                    val updated = recheck.copy(
+                        category = result.category.name,
+                        screenshotSubType = result.screenshotSubType.name,
+                        ocrText = result.ocrText.ifBlank { recheck.ocrText },
+                        aiDescription = result.aiDescription,
+                        semanticTags = result.semanticTags,
+                        junkConfidence = result.junkConfidence,
+                        junkReason = result.junkReason,
+                        sentimentalProtected = recheck.sentimentalProtected || result.sentimentalProtected,
+                        analyzedByProvider = result.providerUsed
+                    )
+                    dao.updatePhoto(updated)
+                    runCatching { aiAdapterLayer.computeOrFetchDualIndexVectors(updated) }
+
+                    val evalAfter = NaturalLanguageRuleEngine.evaluateRule(rule, listOf(updated))
+                    if (evalAfter.matchedForCleanup.isNotEmpty() || result.matchesFocusQuery == true) {
+                        matchedCount++
+                    }
+                }
+                inspectedCount++
+            } else {
+                failedCount++
+                if (lastErrorNote == null) {
+                    lastErrorNote = result.auditLog.verdictSummary
+                }
+            }
+
+            onProgress(index + 1, batch.size, matchedCount)
+        }
+
+        if (rule.id > 0L) {
+            dao.updateCleanupRule(rule.copy(lastEvaluatedAtEpochMs = System.currentTimeMillis()))
+        }
+
+        val message = buildString {
+            when {
+                inspectedCount == 0 && failedCount > 0 ->
+                    append("AI identification failed for $failedCount item(s). Check your provider key/model in AI Settings.")
+                remainingAfterBatch > 0 ->
+                    append("AI identified $matchedCount match(es) across $inspectedCount photo(s) • $remainingAfterBatch more waiting (tap AI Identify for next batch).")
+                failedCount > 0 ->
+                    append("AI identified $matchedCount match(es) across $inspectedCount photo(s) ($failedCount failed).")
+                else ->
+                    append("AI check complete: $matchedCount match(es) found for \"$cleanPrompt\" across $inspectedCount photo(s).")
+            }
+        }
+
+        return RuleAiIdentificationOutcome(
+            status = if (inspectedCount > 0 || failedCount == 0) {
+                RuleAiIdentificationStatus.COMPLETED
+            } else {
+                RuleAiIdentificationStatus.FAILED
+            },
+            inspectedCount = inspectedCount,
+            matchedCount = matchedCount,
+            failedCount = failedCount,
+            remainingCount = remainingAfterBatch,
+            statusMessage = message,
+            failureDetail = lastErrorNote
+        )
+    }
+
+    fun filterUncheckedRuleCandidates(
+        rulePrompt: String,
+        structuralCandidates: List<PhotoEntity>
+    ): List<PhotoEntity> {
+        val clean = rulePrompt.trim()
+        if (clean.isEmpty()) return emptyList()
+        val cfg = aiAdapterLayer.loadConfig()
+        return structuralCandidates.filter { candidate ->
+            !aiAdapterLayer.isPhotoFocusChecked(candidate, clean, cfg)
+        }
+    }
+
+    fun evaluateCloudVisionReadiness(
+        knownCatalogModels: List<com.example.domain.ai.DiscoveredAiModel> = emptyList()
+    ): com.example.domain.ai.CloudVisionReadiness {
+        return aiAdapterLayer.evaluateCloudVisionReadiness(
+            config = aiAdapterLayer.loadConfig(),
+            knownCatalogModels = knownCatalogModels
+        )
+    }
+
     suspend fun addNaturalLanguageRule(prompt: String): CleanupRuleEntity {
         val rule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule(prompt)
         val enriched = rule.copy(
@@ -475,7 +676,39 @@ class LuminaRepository(
         apiKeyOverride = apiKeyOverride
     )
 
+    suspend fun testNanoGptEmbeddingConnection(
+        model: com.example.domain.ai.DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ) = aiAdapterLayer.testNanoGptEmbeddingConnection(
+        model = model,
+        modelIdOverride = modelIdOverride,
+        rawEndpoint = rawEndpoint,
+        apiKeyOverride = apiKeyOverride
+    )
+
     suspend fun clearEncryptedAnalysisCache() {
         encryptedCache.clearAnalysisCacheKeepKeys()
     }
 }
+
+enum class RuleAiIdentificationStatus {
+    COMPLETED,
+    NO_CANDIDATES,
+    NEEDS_API_KEY,
+    LOCAL_ONLY_MODE,
+    VISION_NOT_SUPPORTED,
+    FAILED
+}
+
+data class RuleAiIdentificationOutcome(
+    val status: RuleAiIdentificationStatus,
+    val inspectedCount: Int = 0,
+    val matchedCount: Int = 0,
+    val failedCount: Int = 0,
+    val remainingCount: Int = 0,
+    val statusMessage: String,
+    val failureDetail: String? = null
+)
+

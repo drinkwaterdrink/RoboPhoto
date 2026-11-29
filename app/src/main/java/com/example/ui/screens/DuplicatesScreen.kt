@@ -307,7 +307,10 @@ fun DuplicatesScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
                                 text = "Collections",
                                 style = MaterialTheme.typography.headlineMedium,
@@ -551,7 +554,7 @@ fun DuplicatesScreen(
                             val subjectPhotos = smartCollectionGroups[subject].orEmpty()
                             val coverPhoto = subjectPhotos.firstOrNull() ?: uiState.activePhotos.firstOrNull()
                             val folderCount = remember(subjectPhotos) {
-                                subjectPhotos.map { it.folderName.ifBlank { "Camera" } }.distinct().size.coerceAtLeast(1)
+                                if (subjectPhotos.isEmpty()) 0 else subjectPhotos.map { it.folderName.ifBlank { "Camera" } }.distinct().size
                             }
                             val isSelected = selectedSmartFilter == subject
                             Surface(
@@ -621,7 +624,11 @@ fun DuplicatesScreen(
                                             color = TextSecondary
                                         )
                                         Text(
-                                            text = "$folderCount collections • ${LuminaViewModel.formatBytes(subjectPhotos.sumOf { it.fileSizeBytes })}",
+                                            text = if (subjectPhotos.isEmpty()) {
+                                                "No matching items yet"
+                                            } else {
+                                                "$folderCount ${if (folderCount == 1) "folder" else "folders"} • ${LuminaViewModel.formatBytes(subjectPhotos.sumOf { it.fileSizeBytes })}"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = TextMuted
                                         )
@@ -844,7 +851,7 @@ private fun ClusterInteractiveComparisonCard(
                     } else {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
                                 text = cluster.title,
@@ -852,16 +859,20 @@ private fun ClusterInteractiveComparisonCard(
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
-                            Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "Rename cluster",
-                                tint = TextMuted,
-                                modifier = Modifier
-                                    .size(15.dp)
-                                    .clickable { isEditingTitle = true }
-                            )
+                            IconButton(
+                                onClick = { isEditingTitle = true },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Rename cluster",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -996,24 +1007,29 @@ private fun ClusterInteractiveComparisonCard(
                                         }
                                     }
 
-                                    // Remove from cluster (Mark Not Duplicate)
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = ObsidianBg.copy(alpha = 0.82f),
+                                    // Remove from cluster (Mark Not Duplicate) with generous 40.dp tap hitbox
+                                    Box(
+                                        contentAlignment = Alignment.TopEnd,
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .size(24.dp)
+                                            .size(40.dp)
                                             .clickable { onMarkNotDuplicate(member) }
+                                            .padding(6.dp)
                                             .testTag("mark_not_duplicate_${member.id}")
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Close,
-                                                contentDescription = "Keep separate (not a duplicate)",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(13.dp)
-                                            )
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = ObsidianBg.copy(alpha = 0.86f),
+                                            modifier = Modifier.size(24.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Close,
+                                                    contentDescription = "Keep separate (not a duplicate)",
+                                                    tint = TextSecondary,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }

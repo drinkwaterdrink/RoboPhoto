@@ -2,20 +2,25 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -27,13 +32,16 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -68,6 +76,7 @@ import com.example.ui.theme.DestructiveRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.KeepEmerald
+import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SpineAmber
 import com.example.ui.theme.SpineViolet
 import com.example.ui.theme.TextMuted
@@ -87,6 +96,11 @@ fun RulesScreen(
     onDeleteRule: (CleanupRuleEntity) -> Unit,
     onOpenMatchesInReview: (CleanupRuleEntity) -> Unit,
     onInspectPhoto: (PhotoEntity) -> Unit,
+    countUncheckedAiCandidates: (String, List<PhotoEntity>) -> Int = { _, list -> list.size },
+    onIdentifyPromptWithAi: (String) -> Unit = {},
+    onIdentifyRuleWithAi: (CleanupRuleEntity) -> Unit = {},
+    onCancelAiIdentification: () -> Unit = {},
+    onOpenAiSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var naturalLanguageInput by remember { mutableStateOf("") }
@@ -114,13 +128,20 @@ fun RulesScreen(
         )
     }
 
-    LazyColumn(
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .testTag("rules_screen_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .background(ObsidianBg)
     ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 680.dp)
+                .align(Alignment.TopCenter)
+                .testTag("rules_screen_list"),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
         // 1. Header (Pass 3 Section K: "Automations" user-facing terminology)
         item(key = "automations_header") {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -131,10 +152,86 @@ fun RulesScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Plain-English cleanup rules evaluated locally with automatic safety exclusions. Every action is reversible.",
+                    text = "Plain-English rules filter metadata locally and can use your Vision AI profile to identify visual subjects. Every action is reversible.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
+            }
+        }
+
+        // 1b. Live Vision AI Identification Progress Card
+        if (uiState.automationAiProgress.isRunning) {
+            item(key = "automation_ai_progress_card") {
+                val progress = uiState.automationAiProgress
+                val fraction = if (progress.total > 0) {
+                    (progress.processed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                Surface(
+                    color = CharcoalSurface,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("automation_ai_progress_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Vision AI Identifying \"${progress.prompt}\"",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ElectricBlue,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${progress.processed} / ${progress.total} checked • ${progress.matchedCount} match(es) found",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onCancelAiIdentification,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, DestructiveRed.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("stop_ai_identify_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Stop,
+                                    contentDescription = null,
+                                    tint = DestructiveRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Stop",
+                                    color = DestructiveRed,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            color = ElectricBlue,
+                            trackColor = ElevatedSlate,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
             }
         }
 
@@ -202,6 +299,7 @@ fun RulesScreen(
                                 shape = RoundedCornerShape(999.dp),
                                 border = BorderStroke(1.dp, CardBorderSlate),
                                 modifier = Modifier
+                                    .defaultMinSize(minHeight = 36.dp)
                                     .clickable { naturalLanguageInput = example }
                                     .testTag("nl_example_chip_$idx")
                             ) {
@@ -211,7 +309,7 @@ fun RulesScreen(
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                 )
                             }
                         }
@@ -219,6 +317,21 @@ fun RulesScreen(
 
                     // Live Plain-English & Safety Preview
                     if (parsedPreview != null && livePreviewEvaluation != null) {
+                        val uninspectedPromptCount = remember(
+                            parsedPreview,
+                            livePreviewEvaluation,
+                            uiState.libraryRevision,
+                            uiState.aiConfig,
+                            uiState.encryptedCacheEntries
+                        ) {
+                            if (parsedPreview.requiredKeywordsCsv.isNotBlank()) {
+                                countUncheckedAiCandidates(
+                                    parsedPreview.rawNaturalPrompt,
+                                    livePreviewEvaluation.unmatchedStructuralCandidates
+                                )
+                            } else 0
+                        }
+
                         Surface(
                             color = ElevatedSlate,
                             shape = RoundedCornerShape(14.dp),
@@ -238,8 +351,12 @@ fun RulesScreen(
                                         text = parsedPreview.title,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = KeepEmerald,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                    Spacer(Modifier.width(8.dp))
                                     ForensicPillBadge(
                                         text = "${livePreviewEvaluation.matchingPhotos.size} matches • ${LuminaViewModel.formatBytes(livePreviewEvaluation.recoverableBytes)}",
                                         accentColor = ElectricBlue
@@ -252,15 +369,122 @@ fun RulesScreen(
                                     color = TextPrimary
                                 )
 
+                                if (parsedPreview.requiredKeywordsCsv.isNotBlank()) {
+                                    ForensicPillBadge(
+                                        text = "Subject keywords: ${parsedPreview.requiredKeywordsCsv.replace(",", ", ")}",
+                                        accentColor = SpineViolet
+                                    )
+                                }
+
                                 Text(
                                     text = "Safety Exclusions: ${formatSafetyExclusionsSummary(parsedPreview)} (${livePreviewEvaluation.protectedByExclusions.size} protected)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SpineAmber
                                 )
 
-                                Row(
+                                if (parsedPreview.requiredKeywordsCsv.isNotBlank() && (uninspectedPromptCount > 0 || livePreviewEvaluation.matchedForCleanup.isEmpty())) {
+                                    Surface(
+                                        color = CharcoalSurface,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (uiState.cloudVisionReadiness.isReady) {
+                                                SpineViolet.copy(alpha = 0.45f)
+                                            } else {
+                                                SpineAmber.copy(alpha = 0.45f)
+                                            }
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            when {
+                                                uninspectedPromptCount > 0 && uiState.cloudVisionReadiness.isReady -> {
+                                                    Text(
+                                                        text = "Local filenames/tags matched ${livePreviewEvaluation.matchedForCleanup.size} item(s). $uninspectedPromptCount item(s) haven't been Vision AI-checked for \"${parsedPreview.rawNaturalPrompt}\" yet.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = TextSecondary
+                                                    )
+                                                    val batchSize = minOf(40, uninspectedPromptCount)
+                                                    val buttonLabel = if (uninspectedPromptCount > 40) {
+                                                        "AI Identify ($batchSize of $uninspectedPromptCount)"
+                                                    } else {
+                                                        "AI Identify ($uninspectedPromptCount)"
+                                                    }
+                                                    Button(
+                                                        onClick = { onIdentifyPromptWithAi(naturalLanguageInput) },
+                                                        enabled = !uiState.automationAiProgress.isRunning,
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = SpineViolet,
+                                                            contentColor = Color.White
+                                                        ),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("nl_preview_ai_identify_button")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.AutoAwesome,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(
+                                                            text = if (uiState.automationAiProgress.isRunning) "Identifying..." else buttonLabel,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                }
+                                                uninspectedPromptCount > 0 && !uiState.cloudVisionReadiness.isReady -> {
+                                                    Text(
+                                                        text = "Local filenames/tags matched ${livePreviewEvaluation.matchedForCleanup.size} item(s). ${uiState.cloudVisionReadiness.statusReason}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = TextSecondary
+                                                    )
+                                                    OutlinedButton(
+                                                        onClick = onOpenAiSettings,
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        border = BorderStroke(1.dp, SpineAmber.copy(alpha = 0.65f)),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("nl_preview_open_ai_settings_button")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Settings,
+                                                            contentDescription = null,
+                                                            tint = SpineAmber,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(
+                                                            text = "AI Settings",
+                                                            color = SpineAmber,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                }
+                                                else -> {
+                                                    Text(
+                                                        text = "All ${livePreviewEvaluation.structuralCandidates.size} candidate item(s) have already been AI-checked for \"${parsedPreview.rawNaturalPrompt}\" (0 matches).",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = TextMuted
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     OutlinedButton(
                                         onClick = {
@@ -270,6 +494,7 @@ fun RulesScreen(
                                         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f)),
                                         modifier = Modifier
                                             .weight(1f)
+                                            .heightIn(min = 48.dp)
                                             .testTag("preview_nl_plan_button")
                                     ) {
                                         Icon(
@@ -283,7 +508,9 @@ fun RulesScreen(
                                             text = "Preview Plan",
                                             color = ElectricBlue,
                                             fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
 
@@ -299,12 +526,15 @@ fun RulesScreen(
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier
                                             .weight(1f)
+                                            .heightIn(min = 48.dp)
                                             .testTag("save_nl_rule_button")
                                     ) {
                                         Text(
                                             text = "Save Automation",
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                 }
@@ -346,10 +576,25 @@ fun RulesScreen(
                 protectedByExclusions = emptyList(),
                 totalRecoverableBytes = 0L
             )
+            val uninspectedRuleCount = remember(
+                rule,
+                eval,
+                uiState.libraryRevision,
+                uiState.aiConfig,
+                uiState.encryptedCacheEntries
+            ) {
+                if (rule.requiredKeywordsCsv.isNotBlank()) {
+                    countUncheckedAiCandidates(rule.rawNaturalPrompt, eval.unmatchedStructuralCandidates)
+                } else 0
+            }
             val isExpanded = selectedAutomationIdForPreview == rule.id
             AutomationCard(
                 rule = rule,
                 evaluation = eval,
+                uninspectedAiCount = uninspectedRuleCount,
+                isCloudVisionReady = uiState.cloudVisionReadiness.isReady,
+                cloudVisionStatusReason = uiState.cloudVisionReadiness.statusReason,
+                isAiIdentifyRunning = uiState.automationAiProgress.isRunning,
                 isExpanded = isExpanded,
                 onToggleExpand = {
                     selectedAutomationIdForPreview = if (isExpanded) null else rule.id
@@ -357,6 +602,8 @@ fun RulesScreen(
                 onToggleEnabled = { onToggleRule(rule) },
                 onOpenMatchesInReview = { onOpenMatchesInReview(rule) },
                 onExecute = { onExecuteRule(rule) },
+                onIdentifyWithAi = { onIdentifyRuleWithAi(rule) },
+                onOpenAiSettings = onOpenAiSettings,
                 onDelete = { onDeleteRule(rule) },
                 onInspectPhoto = onInspectPhoto
             )
@@ -365,6 +612,7 @@ fun RulesScreen(
         item(key = "bottom_spacer") {
             Spacer(modifier = Modifier.height(100.dp))
         }
+    }
     }
 }
 
@@ -381,11 +629,17 @@ private fun formatSafetyExclusionsSummary(rule: CleanupRuleEntity): String {
 private fun AutomationCard(
     rule: CleanupRuleEntity,
     evaluation: RuleEvaluationPreview,
+    uninspectedAiCount: Int,
+    isCloudVisionReady: Boolean,
+    cloudVisionStatusReason: String,
+    isAiIdentifyRunning: Boolean,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
     onToggleEnabled: () -> Unit,
     onOpenMatchesInReview: () -> Unit,
     onExecute: () -> Unit,
+    onIdentifyWithAi: () -> Unit,
+    onOpenAiSettings: () -> Unit,
     onDelete: () -> Unit,
     onInspectPhoto: (PhotoEntity) -> Unit
 ) {
@@ -476,6 +730,120 @@ private fun AutomationCard(
                         text = "${LuminaViewModel.formatBytes(evaluation.recoverableBytes)} recoverable",
                         accentColor = SpineAmber
                     )
+                }
+                if (rule.requiredKeywordsCsv.isNotBlank()) {
+                    ForensicPillBadge(
+                        text = "Keywords: ${rule.requiredKeywordsCsv.replace(",", ", ")}",
+                        accentColor = SpineViolet
+                    )
+                }
+            }
+
+            if (rule.requiredKeywordsCsv.isNotBlank() && uninspectedAiCount > 0) {
+                Surface(
+                    color = ElevatedSlate,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isCloudVisionReady) SpineViolet.copy(alpha = 0.45f) else SpineAmber.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = if (isCloudVisionReady) {
+                                    "Vision AI needed"
+                                } else {
+                                    "Vision AI not active"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isCloudVisionReady) SpineViolet else SpineAmber,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (isCloudVisionReady) {
+                                    "$uninspectedAiCount item(s) haven't been AI-checked for \"${rule.rawNaturalPrompt}\" yet."
+                                } else {
+                                    cloudVisionStatusReason
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (isCloudVisionReady) {
+                            val batchSize = minOf(40, uninspectedAiCount)
+                            val label = if (uninspectedAiCount > 40) {
+                                "AI Identify ($batchSize/$uninspectedAiCount)"
+                            } else {
+                                "AI Identify ($uninspectedAiCount)"
+                            }
+                            Button(
+                                onClick = onIdentifyWithAi,
+                                enabled = !isAiIdentifyRunning,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SpineViolet,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("ai_identify_rule_${rule.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (isAiIdentifyRunning) "Running..." else label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onOpenAiSettings,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SpineAmber.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("ai_settings_rule_${rule.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Settings,
+                                    contentDescription = null,
+                                    tint = SpineAmber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "AI Settings",
+                                    color = SpineAmber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -623,7 +991,7 @@ private fun AutomationCard(
                                         fontFamily = FontFamily.Monospace
                                     )
                                     Text(
-                                        text = "targetCategories=${rule.targetCategoriesCsv.ifBlank { "ANY" }} | minAgeDays=${rule.minAgeDays} | minSizeBytes=${rule.minFileSizeBytes} | maxSharpness=${rule.maxSharpnessScore ?: "NONE"} | onlyNonBestDuplicates=${rule.onlyNonBestDuplicates}",
+                                        text = "targetCategories=${rule.targetCategoriesCsv.ifBlank { "ANY" }} | requiredKeywords=${rule.requiredKeywordsCsv.ifBlank { "NONE" }} | minAgeDays=${rule.minAgeDays} | minSizeBytes=${rule.minFileSizeBytes} | maxSharpness=${rule.maxSharpnessScore ?: "NONE"} | onlyNonBestDuplicates=${rule.onlyNonBestDuplicates}",
                                         color = TextMuted,
                                         fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace
@@ -641,7 +1009,9 @@ private fun AutomationCard(
                     ) {
                         IconButton(
                             onClick = onDelete,
-                            modifier = Modifier.testTag("delete_rule_${rule.id}")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("delete_rule_${rule.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.DeleteOutline,
@@ -650,16 +1020,19 @@ private fun AutomationCard(
                             )
                         }
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             if (evaluation.matchingPhotos.isNotEmpty()) {
                                 OutlinedButton(
                                     onClick = onOpenMatchesInReview,
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f)),
-                                    modifier = Modifier.testTag("review_rule_matches_${rule.id}")
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("review_rule_matches_${rule.id}")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Swipe,
@@ -672,7 +1045,9 @@ private fun AutomationCard(
                                         text = "Review ${evaluation.matchingPhotos.size}",
                                         color = ElectricBlue,
                                         fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -685,7 +1060,9 @@ private fun AutomationCard(
                                         contentColor = Color.White
                                     ),
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.testTag("execute_rule_${rule.id}")
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("execute_rule_${rule.id}")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.PlayArrow,
@@ -696,7 +1073,9 @@ private fun AutomationCard(
                                     Text(
                                         text = "Stage ${evaluation.matchingPhotos.size} to Bin",
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }

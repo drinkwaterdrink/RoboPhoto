@@ -11,6 +11,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.LuminaDatabase
+import com.example.data.local.OcrStatus
 import com.example.data.local.PhotoCategory
 import com.example.data.local.PhotoEntity
 import com.example.data.local.ScreenshotSubType
@@ -19,22 +20,38 @@ import com.example.data.local.TriageStatus
 import com.example.data.repository.LuminaRepository
 import com.example.data.security.EncryptedMediaCache
 import com.example.domain.ai.AiAdapterConfig
+import com.example.domain.ai.AiImageQualityPreset
 import com.example.domain.ai.AiProviderType
 import com.example.domain.ai.ByokAiAdapterLayer
 import com.example.domain.ai.ByokConnectionProfile
 import com.example.domain.ai.SubscriptionInclusionStatus
+import com.example.domain.maintenance.BackgroundMaintenanceConfig
+import com.example.domain.maintenance.BackgroundMaintenancePrefs
+import com.example.domain.maintenance.BackgroundMaintenanceScheduler
+import com.example.domain.maintenance.LibraryMaintenanceWorker
+import com.example.domain.maintenance.MaintenanceInterval
+import com.example.domain.maintenance.MaintenanceSummaryEvaluator
 import com.example.domain.rules.NaturalLanguageRuleEngine
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.domain.scanner.DeletionExecutionOutcome
+import com.example.domain.scanner.LocalOcrEngine
 import com.example.domain.scanner.MediaDeletionCoordinator
 import com.example.domain.scanner.MediaIdentityVerifier
 import com.example.domain.scanner.MediaMetadataReader
 import com.example.domain.scanner.MediaScanDecision
 import com.example.domain.scanner.MediaScannerEngine
+import com.example.domain.scanner.OnDeviceTextExtractor
 import com.example.domain.scanner.SourceDeleteAttemptResult
 import com.example.domain.scanner.SourceMediaDeletionGateway
 import com.example.domain.scanner.SourceMediaMetadata
 import com.example.domain.scanner.VerifiedUndoEntry
+import com.example.ui.viewmodel.LuminaViewModel
 import java.io.File
+import java.io.FileOutputStream
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -975,6 +992,7 @@ class ExampleRobolectricTest {
         assertEquals(470, geminiUsage.totalTokens)
     }
 
+    @Suppress("DEPRECATION")
     @Test
     fun performancePassByteBudgetedCachesDownscalingAndMemoryTrimming_stayWithinBounds() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -1148,4 +1166,937 @@ class ExampleRobolectricTest {
         assertEquals(64, syntheticBmp.height)
         syntheticBmp.recycle()
     }
+
+    @Test
+    fun reviewBinPermanentDeleteHandlesPhotoPickerUrisMissingFilesAndCacheEviction() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LuminaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val dao = db.luminaDao()
+        val verifier = MediaIdentityVerifier(dao)
+        val gateway = com.example.domain.scanner.AndroidSourceMediaDeletionGateway(context)
+
+        // 1. URI classification: Photo Picker URIs MUST NOT be classified as MediaStore volume URIs
+        val pickerUri = Uri.parse("content://media/picker/0/com.android.providers.media.photopicker/media/10000123")
+        val legacyPickerUri = Uri.parse("content://media/picker_get_content/0/com.android.providers.media.photopicker/media/555")
+        val volumePhotoUri = Uri.parse("content://media/external/images/media/9012")
+        val volumeVideoUri = Uri.parse("content://media/external_primary/video/media/9013")
+
+        assertTrue(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isPhotoPickerUri(pickerUri))
+        assertTrue(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isPhotoPickerUri(legacyPickerUri))
+        assertFalse(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isMediaStoreVolumeUri(pickerUri))
+        assertFalse(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isMediaStoreVolumeUri(legacyPickerUri))
+        assertTrue(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isMediaStoreVolumeUri(volumePhotoUri))
+        assertTrue(com.example.domain.scanner.AndroidSourceMediaDeletionGateway.isMediaStoreVolumeUri(volumeVideoUri))
+
+        // 2. Prepare 2 file items: one real file on disk, one already missing on disk, plus 1 simulated read-only picker item
+        val realFile = File(context.cacheDir, "bin_real_delete.jpg").apply {
+            writeBytes(ByteArray(2048) { 0x11 })
+        }
+        val missingFile = File(context.cacheDir, "bin_already_missing.jpg").apply {
+            if (exists()) delete()
+        }
+
+        val realEntity = PhotoEntity(
+            uriString = Uri.fromFile(realFile).toString(),
+            title = "bin_real_delete.jpg",
+            folderName = "Cache",
+            dateTakenEpochMs = 1_750_000_000_000L,
+            fileSizeBytes = 2048L,
+            width = 400,
+            height = 400,
+            dHash = "1111222233334444",
+            pHash = "4444333322221111",
+            sharpnessScore = 60,
+            laplacianVariance = 100f,
+            exposureScore = 70,
+            framingScore = 70,
+            overallQualityScore = 65,
+            category = PhotoCategory.SCREENSHOT.name,
+            triageStatus = TriageStatus.TRASH_VAULT.name,
+            vaultedAtEpochMs = System.currentTimeMillis()
+        )
+        val missingEntity = realEntity.copy(
+            uriString = Uri.fromFile(missingFile).toString(),
+            title = "bin_already_missing.jpg",
+            fileSizeBytes = 5000L
+        )
+        val pickerEntity = realEntity.copy(
+            uriString = pickerUri.toString(),
+            title = "picker_readonly.jpg",
+            fileSizeBytes = 8192L
+        )
+
+        val insertedIds = dao.insertPhotosIgnoreConflicts(listOf(realEntity, missingEntity, pickerEntity))
+        val savedReal = dao.getPhotoById(insertedIds[0])!!
+        val savedMissing = dao.getPhotoById(insertedIds[1])!!
+        val savedPicker = dao.getPhotoById(insertedIds[2])!!
+
+        // Populate caches to verify both thumbnail and storyboard eviction on deletion
+        val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        com.example.ui.components.MediaThumbnailIdentityCache.put(savedReal.stableIdentityKey, bmp)
+        com.example.ui.components.VideoStoryboardCache.put(savedReal.stableIdentityKey, listOf(bmp))
+
+        // Custom gateway wrapping Android gateway while forcing pickerUri to be treated as accessible read-only picker URI
+        val testGateway = object : SourceMediaDeletionGateway {
+            override suspend fun attemptDirectSourceDelete(photo: PhotoEntity): SourceDeleteAttemptResult {
+                return if (photo.uriString == pickerUri.toString()) {
+                    SourceDeleteAttemptResult.Failed(
+                        reason = "Imported via Photo Picker (read-only access on Android).",
+                        isReadOnlyReference = true
+                    )
+                } else {
+                    gateway.attemptDirectSourceDelete(photo)
+                }
+            }
+
+            override fun isSourceUriStillAccessible(uri: Uri): Boolean = gateway.isSourceUriStillAccessible(uri)
+            override fun createBatchDeleteIntentSender(uris: List<Uri>): IntentSender? = gateway.createBatchDeleteIntentSender(uris)
+        }
+
+        val coordinator = MediaDeletionCoordinator(dao, verifier, testGateway)
+        val outcome = coordinator.executePermanentDelete(listOf(savedReal, savedMissing, savedPicker))
+        assertTrue(outcome is DeletionExecutionOutcome.Completed)
+        val result = (outcome as DeletionExecutionOutcome.Completed).result
+
+        // Real file deleted (2048 bytes counted), already-missing file cleaned from Room (0 extra bytes), picker item failed cleanly
+        assertEquals(3, result.requestedCount)
+        assertEquals(2, result.confirmedDeletedCount)
+        assertEquals(1, result.failedCount)
+        assertEquals(2048L, result.confirmedFreedBytes)
+        assertTrue(result.confirmedDeletedPhotoIds.contains(savedReal.id))
+        assertTrue(result.confirmedDeletedPhotoIds.contains(savedMissing.id))
+        assertTrue(result.hasRemovableFailedReferences)
+        assertTrue(result.failedItems.first().isReadOnlyReference)
+
+        assertNull(dao.getPhotoById(savedReal.id))
+        assertNull(dao.getPhotoById(savedMissing.id))
+        assertNotNull(dao.getPhotoById(savedPicker.id))
+        assertNull(com.example.ui.components.MediaThumbnailIdentityCache.get(savedReal.stableIdentityKey))
+        assertNull(com.example.ui.components.VideoStoryboardCache.get(savedReal.stableIdentityKey))
+
+        // 3. Explicit index removal of read-only Photo Picker reference clears Room without misreporting freed bytes
+        val refRemoval = coordinator.removeUnremovableReferencesFromBin(listOf(savedPicker))
+        assertEquals(1, refRemoval.referenceRemovedCount)
+        assertEquals(0, refRemoval.confirmedDeletedCount)
+        assertEquals(0L, refRemoval.confirmedFreedBytes)
+        assertNull(dao.getPhotoById(savedPicker.id))
+
+        db.close()
+    }
+
+    @Test
+    fun aiImageQualityPresetsDefaultToBalancedPreserveCustomConfigAndEstimatePayloads() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        File(context.filesDir, EncryptedMediaCache.VAULT_FILE_NAME).delete()
+        val cache = EncryptedMediaCache(context)
+
+        val adapterLayer = ByokAiAdapterLayer(context, cache)
+        val freshCfg = adapterLayer.loadConfig()
+        assertEquals(768, freshCfg.maxImageDimensionPx)
+        assertEquals(85, freshCfg.jpegQuality)
+        assertEquals(
+            AiImageQualityPreset.BALANCED,
+            AiImageQualityPreset.matchingPreset(freshCfg.maxImageDimensionPx, freshCfg.jpegQuality)
+        )
+
+        // Verify persisted custom config is preserved and never overwritten back to Balanced
+        adapterLayer.saveConfig(
+            freshCfg.copy(
+                maxImageDimensionPx = 1024,
+                jpegQuality = 92
+            )
+        )
+        val reloadedMax = adapterLayer.loadConfig()
+        assertEquals(1024, reloadedMax.maxImageDimensionPx)
+        assertEquals(92, reloadedMax.jpegQuality)
+        assertEquals(
+            AiImageQualityPreset.MAXIMUM_DETAIL,
+            AiImageQualityPreset.matchingPreset(reloadedMax.maxImageDimensionPx, reloadedMax.jpegQuality)
+        )
+
+        // Verify non-preset custom pair returns null for matchingPreset & renders valid range estimate
+        assertNull(AiImageQualityPreset.matchingPreset(768, 65))
+        val efficientBytes = AiImageQualityPreset.estimateTypicalCompressedBytesPerImage(512, 75)
+        val balancedBytes = AiImageQualityPreset.estimateTypicalCompressedBytesPerImage(768, 85)
+        val maxBytes = AiImageQualityPreset.estimateTypicalCompressedBytesPerImage(1024, 92)
+        assertTrue(efficientBytes < balancedBytes)
+        assertTrue(balancedBytes < maxBytes)
+
+        val balancedRangeLabel = AiImageQualityPreset.estimatePreviewPayloadRangeLabel(768, 85)
+        assertTrue(balancedRangeLabel.startsWith("Approx. ~"))
+        assertTrue(balancedRangeLabel.contains("KB"))
+    }
+
+    @Test
+    fun localOcrPipelinePersistsRecognizedTextAndSearchabilityInRoom() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LuminaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val dao = db.luminaDao()
+        val cache = EncryptedMediaCache(context)
+        val scanner = MediaScannerEngine(cache)
+        val aiAdapter = ByokAiAdapterLayer(context, cache)
+
+        val imgFile = File(context.cacheDir, "Screenshot_2026_receipt_test.jpg")
+        FileOutputStream(imgFile).use { out ->
+            val bmp = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.WHITE)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            bmp.recycle()
+        }
+
+        val pendingReceipt = PhotoEntity(
+            uriString = Uri.fromFile(imgFile).toString(),
+            title = "Screenshot_2026_receipt_test.jpg",
+            folderName = "Screenshots",
+            dateTakenEpochMs = 1_750_000_000_000L,
+            fileSizeBytes = imgFile.length(),
+            width = 120,
+            height = 120,
+            dHash = "aaaabbbbccccdddd",
+            pHash = "1111222233334444",
+            sharpnessScore = 80,
+            laplacianVariance = 240f,
+            exposureScore = 80,
+            framingScore = 80,
+            overallQualityScore = 80,
+            category = PhotoCategory.SCREENSHOT.name,
+            screenshotSubType = ScreenshotSubType.OLD_UI_CAPTURE.name,
+            ocrStatus = OcrStatus.PENDING.name,
+            triageStatus = TriageStatus.UNREVIEWED.name
+        )
+        val normalCameraPhoto = pendingReceipt.copy(
+            uriString = "content://media/external/images/media/99901",
+            title = "IMG_20260401_120000.jpg",
+            folderName = "Camera",
+            category = PhotoCategory.LANDSCAPE.name,
+            screenshotSubType = ScreenshotSubType.NONE.name,
+            ocrStatus = OcrStatus.NOT_NEEDED.name
+        )
+
+        val insertedIds = dao.insertPhotosIgnoreConflicts(listOf(pendingReceipt, normalCameraPhoto))
+        assertEquals(2, insertedIds.size)
+        assertEquals(1, dao.getPendingOcrCandidates(10).size)
+
+        val fakeExtractor = OnDeviceTextExtractor { _ ->
+            Result.success("ORDER #88412 TOTAL $42.99 RECEIPT PAID")
+        }
+        val repo = LuminaRepository(
+            appContext = context,
+            dao = dao,
+            encryptedCache = cache,
+            scannerEngine = scanner,
+            aiAdapterLayer = aiAdapter,
+            localOcrEngine = LocalOcrEngine(fakeExtractor)
+        )
+
+        val processed = repo.runPendingLocalOcrPass(limit = 10)
+        assertEquals(1, processed)
+        assertEquals(0, dao.getPendingOcrCandidates(10).size)
+
+        val updated = dao.getPhotoById(insertedIds[0])!!
+        assertEquals(OcrStatus.SUCCESS.name, updated.ocrStatus)
+        assertEquals("ORDER #88412 TOTAL $42.99 RECEIPT PAID", updated.ocrText)
+        assertEquals(LocalOcrEngine.ENGINE_VERSION_MLKIT, updated.ocrEngineVersion)
+        assertTrue(updated.ocrAnalyzedAt > 0L)
+        assertEquals(PhotoCategory.RECEIPT.name, updated.category)
+        assertTrue(updated.sentimentalProtected)
+
+        db.close()
+    }
+
+    @Test
+    fun emptyLibraryDerivedStateHasZeroFoldersPlacesAndHonestCounts() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LuminaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val cache = EncryptedMediaCache(context)
+        val scanner = MediaScannerEngine(cache)
+        val aiAdapter = ByokAiAdapterLayer(context, cache)
+        val repo = LuminaRepository(
+            appContext = context,
+            dao = db.luminaDao(),
+            encryptedCache = cache,
+            scannerEngine = scanner,
+            aiAdapterLayer = aiAdapter
+        )
+        val viewModel = LuminaViewModel(repo)
+
+        val emptyDerived = viewModel.computeLibraryDerivedState(
+            photos = emptyList(),
+            rules = emptyList(),
+            goalMb = 1000
+        )
+        assertEquals(0, emptyDerived.photoCount)
+        assertEquals(0, emptyDerived.videoCount)
+        assertEquals(0, emptyDerived.folderCount)
+        assertEquals(0, emptyDerived.peoplePhotoCount)
+        assertEquals(0, emptyDerived.duplicateClusters.size)
+
+        db.close()
+    }
+
+    @Test
+    fun naturalLanguageRuleEngineExclusionsAgeParsingAndSemanticSearchWork() {
+        val now = 1_750_000_000_000L
+        val oldMs = now - (120L * 24L * 60L * 60L * 1000L)
+
+        // 1. Address exclusion protects ADDRESS_MAP (and NOT IMPORTANT_CONVERSATION when only address is excluded)
+        val addressRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule(
+            "Screenshots older than 2 weeks except addresses"
+        )
+        assertEquals(14, addressRule.minAgeDays)
+        val yearsRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule(
+            "Documents older than 2 years"
+        )
+        assertEquals(730, yearsRule.minAgeDays)
+        assertTrue(yearsRule.targetCategoriesCsv.contains(PhotoCategory.DOCUMENT.name))
+
+        val addressMapShot = PhotoEntity(
+            id = 1L,
+            uriString = "content://media/external/images/media/9101",
+            title = "Screen_9101.png",
+            folderName = "Screenshots",
+            dateTakenEpochMs = oldMs,
+            capturedAtEpochMs = oldMs,
+            fileSizeBytes = 250_000L,
+            width = 1080,
+            height = 2400,
+            dHash = "1111222233334444",
+            pHash = "4444333322221111",
+            sharpnessScore = 80,
+            laplacianVariance = 300f,
+            exposureScore = 80,
+            framingScore = 80,
+            overallQualityScore = 80,
+            category = PhotoCategory.SCREENSHOT.name,
+            screenshotSubType = ScreenshotSubType.ADDRESS_MAP.name
+        )
+        val conversationShot = addressMapShot.copy(
+            id = 2L,
+            uriString = "content://media/external/images/media/9102",
+            title = "Screen_9102.png",
+            screenshotSubType = ScreenshotSubType.IMPORTANT_CONVERSATION.name
+        )
+        val serialTagShot = addressMapShot.copy(
+            id = 3L,
+            uriString = "content://media/external/images/media/9103",
+            title = "Screen_9103.png",
+            screenshotSubType = ScreenshotSubType.SERIAL_MODEL_TAG.name
+        )
+        val wifiPasswordShot = addressMapShot.copy(
+            id = 4L,
+            uriString = "content://media/external/images/media/9104",
+            title = "Screen_9104.png",
+            screenshotSubType = ScreenshotSubType.PASSWORD_WIFI.name
+        )
+
+        val addrPreview = NaturalLanguageRuleEngine.evaluateRule(addressRule, listOf(addressMapShot, conversationShot))
+        assertEquals(1, addrPreview.protectedByExclusions.size)
+        assertEquals(addressMapShot.id, addrPreview.protectedByExclusions.first().first.id)
+        assertEquals(1, addrPreview.matchedForCleanup.size)
+        assertEquals(conversationShot.id, addrPreview.matchedForCleanup.first().id)
+
+        // 2. Serial & WiFi exclusions protect matching screenshot subtypes
+        val serialAndWifiRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule(
+            "Screenshots older than 90 days unless they contain serial numbers or wifi"
+        )
+        val serialWifiPreview = NaturalLanguageRuleEngine.evaluateRule(
+            serialAndWifiRule,
+            listOf(serialTagShot, wifiPasswordShot)
+        )
+        assertEquals(0, serialWifiPreview.matchedForCleanup.size)
+        assertEquals(2, serialWifiPreview.protectedByExclusions.size)
+
+        // 3. Semantic search strips trailing punctuation and matches capture year/month
+        val receiptPhoto = addressMapShot.copy(
+            id = 5L,
+            uriString = "content://media/external/images/media/9105",
+            title = "Grocery_Order.jpg",
+            category = PhotoCategory.RECEIPT.name,
+            screenshotSubType = ScreenshotSubType.RECEIPT_INVOICE.name
+        )
+        val searchResults = NaturalLanguageRuleEngine.semanticSearch(
+            query = "receipts, please?",
+            allPhotos = listOf(receiptPhoto, conversationShot)
+        )
+        assertEquals(1, searchResults.size)
+        assertEquals(receiptPhoto.id, searchResults.first().id)
+    }
+
+    @Test
+    fun smartBatchesKeepDuplicatesAndSimilarPhotosDisjointAndSkipWrapsCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LuminaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val cache = EncryptedMediaCache(context)
+        val scanner = MediaScannerEngine(cache)
+        val aiAdapter = ByokAiAdapterLayer(context, cache)
+        val repo = LuminaRepository(
+            appContext = context,
+            dao = db.luminaDao(),
+            encryptedCache = cache,
+            scannerEngine = scanner,
+            aiAdapterLayer = aiAdapter
+        )
+        val viewModel = LuminaViewModel(repo)
+
+        val now = 1_750_000_000_000L
+        val bestNear = PhotoEntity(
+            id = 10L,
+            uriString = "content://media/external/images/media/10",
+            title = "Park_1.jpg",
+            folderName = "Camera",
+            dateTakenEpochMs = now,
+            capturedAtEpochMs = now,
+            fileSizeBytes = 2_000_000L,
+            width = 1920,
+            height = 1080,
+            dHash = "55aa55aa55aa55aa",
+            pHash = "33cc33cc33cc33cc",
+            sharpnessScore = 92,
+            laplacianVariance = 400f,
+            exposureScore = 85,
+            framingScore = 85,
+            overallQualityScore = 90,
+            duplicateClusterId = "cluster_near_1",
+            clusterType = com.example.data.local.MediaClusterType.NEAR_DUPLICATE.name,
+            isBestShotInCluster = true,
+            category = PhotoCategory.LANDSCAPE.name,
+            triageStatus = TriageStatus.UNREVIEWED.name
+        )
+        val extraNearA = bestNear.copy(
+            id = 11L,
+            uriString = "content://media/external/images/media/11",
+            title = "Park_2.jpg",
+            isBestShotInCluster = false,
+            sharpnessScore = 70
+        )
+        val extraNearB = bestNear.copy(
+            id = 12L,
+            uriString = "content://media/external/images/media/12",
+            title = "Park_3.jpg",
+            isBestShotInCluster = false,
+            sharpnessScore = 65
+        )
+
+        // With zero EXACT_DUPLICATE items, Duplicates must be omitted and extras appear only in Similar Photos
+        val derived = viewModel.computeLibraryDerivedState(
+            photos = listOf(bestNear, extraNearA, extraNearB),
+            rules = emptyList(),
+            goalMb = 500
+        )
+        assertNull(derived.smartBatches.find { it.id == "queue_duplicates" })
+        val similarBatch = derived.smartBatches.find { it.id == "queue_similar" }
+        assertNotNull(similarBatch)
+        assertEquals(2, similarBatch!!.photos.size)
+
+        // Verify Skip wraps cleanly through a 3-item deck without stalling on the final item
+        val deck = listOf(bestNear, extraNearA, extraNearB)
+        val deckIds = deck.map { it.id }
+
+        viewModel.skipPhotoInReview(bestNear, deckIds)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(setOf(10L), viewModel.uiState.value.skippedPhotoIds)
+
+        viewModel.skipPhotoInReview(extraNearA, deckIds)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(setOf(10L, 11L), viewModel.uiState.value.skippedPhotoIds)
+
+        // Skipping the 3rd (last unskipped) item wraps cleanly so 10L & 11L become reviewable again while 12L moves behind them
+        viewModel.skipPhotoInReview(extraNearB, deckIds)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(setOf(12L), viewModel.uiState.value.skippedPhotoIds)
+
+        // Subsequent skip of 10L advances without getting stuck!
+        viewModel.skipPhotoInReview(bestNear, deckIds)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(setOf(12L, 10L), viewModel.uiState.value.skippedPhotoIds)
+
+        db.close()
+    }
+
+    @Test
+    fun encryptedCacheUsesAtomicPersistenceAndReportsZeroHitRateBeforeLookups() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cacheFile = File(context.filesDir, EncryptedMediaCache.VAULT_FILE_NAME)
+        val tempFile = File(context.filesDir, "${EncryptedMediaCache.VAULT_FILE_NAME}.tmp")
+        cacheFile.delete()
+        tempFile.writeText("leftover_corrupted_temp_data")
+
+        val freshCache = EncryptedMediaCache(context)
+        // Leftover temp file is cleaned up on load and initial empty hit rate is honestly 0%
+        assertFalse(tempFile.exists())
+        assertEquals(0, freshCache.hitRatePercent())
+
+        val emptyStats = com.example.ui.components.CacheStatsSnapshot(
+            name = "TestCache",
+            currentBytes = 0L,
+            maxBytes = 1024L,
+            entryCount = 0,
+            hitCount = 0,
+            missCount = 0,
+            evictionCount = 0
+        )
+        assertEquals(0, emptyStats.hitRatePercent)
+
+        freshCache.put("atomic_test_key", "atomic_test_value")
+        assertTrue(cacheFile.exists())
+        assertFalse(tempFile.exists())
+
+        val reloadedCache = EncryptedMediaCache(context)
+        assertEquals("atomic_test_value", reloadedCache.get("atomic_test_key"))
+        assertEquals(100, reloadedCache.hitRatePercent())
+        assertNull(reloadedCache.get("missing_key"))
+        assertEquals(50, reloadedCache.hitRatePercent())
+    }
+
+    @Test
+    fun explicitMigration6To7BackfillsOcrStatusAndPreservesUserTriage() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_migration_6_to_7_${System.currentTimeMillis()}.db"
+        context.deleteDatabase(dbName)
+
+        val callback = object : SupportSQLiteOpenHelper.Callback(2) {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `photos` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uriString` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `folderName` TEXT NOT NULL,
+                        `dateTakenEpochMs` INTEGER NOT NULL,
+                        `fileSizeBytes` INTEGER NOT NULL,
+                        `width` INTEGER NOT NULL,
+                        `height` INTEGER NOT NULL,
+                        `dHash` TEXT NOT NULL,
+                        `pHash` TEXT NOT NULL,
+                        `sharpnessScore` INTEGER NOT NULL,
+                        `laplacianVariance` REAL NOT NULL,
+                        `exposureScore` INTEGER NOT NULL,
+                        `framingScore` INTEGER NOT NULL,
+                        `overallQualityScore` INTEGER NOT NULL,
+                        `duplicateClusterId` TEXT,
+                        `isBestShotInCluster` INTEGER NOT NULL,
+                        `bestShotReason` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `screenshotSubType` TEXT NOT NULL,
+                        `ocrText` TEXT NOT NULL,
+                        `aiDescription` TEXT NOT NULL,
+                        `semanticTags` TEXT NOT NULL,
+                        `junkConfidence` REAL NOT NULL,
+                        `junkReason` TEXT NOT NULL,
+                        `sentimentalProtected` INTEGER NOT NULL,
+                        `triageStatus` TEXT NOT NULL,
+                        `vaultedAtEpochMs` INTEGER,
+                        `analyzedByProvider` TEXT NOT NULL,
+                        `mediaType` TEXT NOT NULL DEFAULT 'IMAGE',
+                        `durationMs` INTEGER NOT NULL DEFAULT 0,
+                        `mimeType` TEXT NOT NULL DEFAULT 'image/jpeg'
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cleanup_rules` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `rawNaturalPrompt` TEXT NOT NULL,
+                        `minAgeDays` INTEGER NOT NULL,
+                        `maxAgeDays` INTEGER,
+                        `targetCategoriesCsv` TEXT NOT NULL,
+                        `excludedKeywordsCsv` TEXT NOT NULL,
+                        `requiredKeywordsCsv` TEXT NOT NULL,
+                        `maxSharpnessScore` INTEGER,
+                        `onlyNonBestDuplicates` INTEGER NOT NULL,
+                        `minJunkConfidence` REAL NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_audit_logs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `timestampEpochMs` INTEGER NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `modelName` TEXT NOT NULL,
+                        `photoTitle` TEXT NOT NULL,
+                        `downscaledDimension` TEXT NOT NULL,
+                        `payloadBytes` INTEGER NOT NULL,
+                        `estimatedTokens` INTEGER NOT NULL,
+                        `estimatedCostUsd` REAL NOT NULL,
+                        `servedFromEncryptedCache` INTEGER NOT NULL,
+                        `verdictSummary` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(callback)
+                .build()
+        )
+        val sqliteDb = helper.writableDatabase
+        LuminaDatabase.MIGRATION_2_3.migrate(sqliteDb)
+        LuminaDatabase.MIGRATION_3_4.migrate(sqliteDb)
+        LuminaDatabase.MIGRATION_4_5.migrate(sqliteDb)
+        LuminaDatabase.MIGRATION_5_6.migrate(sqliteDb)
+        sqliteDb.version = 6
+
+        // Row 1: Legacy receipt with existing OCR text -> expects SUCCESS + legacy_v1
+        sqliteDb.execSQL(
+            """
+            INSERT INTO `photos` (
+                `id`, `uriString`, `title`, `folderName`, `dateTakenEpochMs`, `fileSizeBytes`,
+                `width`, `height`, `dHash`, `pHash`, `sharpnessScore`, `laplacianVariance`,
+                `exposureScore`, `framingScore`, `overallQualityScore`, `duplicateClusterId`,
+                `isBestShotInCluster`, `bestShotReason`, `category`, `screenshotSubType`,
+                `ocrText`, `aiDescription`, `semanticTags`, `junkConfidence`, `junkReason`,
+                `sentimentalProtected`, `triageStatus`, `vaultedAtEpochMs`, `analyzedByProvider`,
+                `mediaType`, `durationMs`, `mimeType`
+            ) VALUES (
+                1, 'content://media/external/images/media/601', 'Receipt_Legacy.jpg', 'Receipts',
+                1740000000000, 120000, 1080, 1920, '1111', '2222', 88, 120.0, 80, 80, 85,
+                NULL, 0, '', 'RECEIPT', 'RECEIPT_INVOICE', 'TOTAL $42.00', '', '', 0.1, '', 1,
+                'KEEP', NULL, 'Local', 'IMAGE', 0, 'image/jpeg'
+            )
+            """.trimIndent()
+        )
+        // Row 2: Screenshot without OCR text -> expects PENDING
+        sqliteDb.execSQL(
+            """
+            INSERT INTO `photos` (
+                `id`, `uriString`, `title`, `folderName`, `dateTakenEpochMs`, `fileSizeBytes`,
+                `width`, `height`, `dHash`, `pHash`, `sharpnessScore`, `laplacianVariance`,
+                `exposureScore`, `framingScore`, `overallQualityScore`, `duplicateClusterId`,
+                `isBestShotInCluster`, `bestShotReason`, `category`, `screenshotSubType`,
+                `ocrText`, `aiDescription`, `semanticTags`, `junkConfidence`, `junkReason`,
+                `sentimentalProtected`, `triageStatus`, `vaultedAtEpochMs`, `analyzedByProvider`,
+                `mediaType`, `durationMs`, `mimeType`
+            ) VALUES (
+                2, 'content://media/external/images/media/602', 'Screen_Pending.png', 'Screenshots',
+                1740000005000, 220000, 1080, 2400, '3333', '4444', 90, 150.0, 82, 82, 86,
+                NULL, 0, '', 'SCREENSHOT', 'NONE', '', '', '', 0.7, '', 0,
+                'UNREVIEWED', NULL, 'Local', 'IMAGE', 0, 'image/png'
+            )
+            """.trimIndent()
+        )
+        // Row 3: Camera landscape photo without OCR text -> expects NOT_NEEDED
+        sqliteDb.execSQL(
+            """
+            INSERT INTO `photos` (
+                `id`, `uriString`, `title`, `folderName`, `dateTakenEpochMs`, `fileSizeBytes`,
+                `width`, `height`, `dHash`, `pHash`, `sharpnessScore`, `laplacianVariance`,
+                `exposureScore`, `framingScore`, `overallQualityScore`, `duplicateClusterId`,
+                `isBestShotInCluster`, `bestShotReason`, `category`, `screenshotSubType`,
+                `ocrText`, `aiDescription`, `semanticTags`, `junkConfidence`, `junkReason`,
+                `sentimentalProtected`, `triageStatus`, `vaultedAtEpochMs`, `analyzedByProvider`,
+                `mediaType`, `durationMs`, `mimeType`
+            ) VALUES (
+                3, 'content://media/external/images/media/603', 'Sunset.jpg', 'Camera',
+                1740000010000, 3200000, 4000, 3000, '5555', '6666', 95, 250.0, 88, 90, 92,
+                NULL, 0, '', 'LANDSCAPE', 'NONE', '', '', '', 0.0, '', 0,
+                'UNREVIEWED', NULL, 'Local', 'IMAGE', 0, 'image/jpeg'
+            )
+            """.trimIndent()
+        )
+
+        sqliteDb.close()
+        helper.close()
+
+        val dbV7 = Room.databaseBuilder(context, LuminaDatabase::class.java, dbName)
+            .addMigrations(*LuminaDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        runBlocking {
+            val all = dbV7.luminaDao().getAllPhotosOnce().sortedBy { it.id }
+            assertEquals(3, all.size)
+
+            assertEquals(OcrStatus.SUCCESS, all[0].ocrStatusEnum)
+            assertEquals("legacy_v1", all[0].ocrEngineVersion)
+            assertEquals("TOTAL $42.00", all[0].ocrText)
+            assertEquals(TriageStatus.KEEP, all[0].triageStatusEnum)
+
+            assertEquals(OcrStatus.PENDING, all[1].ocrStatusEnum)
+            assertEquals(TriageStatus.UNREVIEWED, all[1].triageStatusEnum)
+
+            assertEquals(OcrStatus.NOT_NEEDED, all[2].ocrStatusEnum)
+            assertEquals(TriageStatus.UNREVIEWED, all[2].triageStatusEnum)
+        }
+
+        dbV7.close()
+        context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun backgroundMaintenanceSchedulingAndWorkerEvaluateCleanableCandidatesSafely() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val workManager = WorkManager.getInstance(context)
+
+        val config = BackgroundMaintenanceConfig(
+            enabled = true,
+            interval = MaintenanceInterval.DAILY,
+            requiresCharging = true,
+            notificationsEnabled = false,
+            alertThresholdItems = 10
+        )
+        BackgroundMaintenanceScheduler.applySchedule(context, config)
+
+        val scheduledInfos = workManager
+            .getWorkInfosForUniqueWork(BackgroundMaintenanceScheduler.UNIQUE_WORK_NAME)
+            .get()
+        assertEquals(1, scheduledInfos.size)
+        assertEquals(WorkInfo.State.ENQUEUED, scheduledInfos.first().state)
+
+        // Verify candidate evaluator ignores KEEP/VAULT and counts duplicate extras + blurry/screenshot items
+        val samplePhotos = listOf(
+            PhotoEntity(
+                id = 1L,
+                uriString = "content://media/1",
+                title = "Best.jpg",
+                folderName = "Camera",
+                dateTakenEpochMs = 1_740_000_000_000L,
+                fileSizeBytes = 2_000_000L,
+                width = 4000,
+                height = 3000,
+                dHash = "1",
+                pHash = "1",
+                sharpnessScore = 92,
+                laplacianVariance = 300f,
+                exposureScore = 85,
+                framingScore = 85,
+                overallQualityScore = 90,
+                duplicateClusterId = "c1",
+                isBestShotInCluster = true,
+                category = PhotoCategory.LANDSCAPE.name,
+                triageStatus = TriageStatus.UNREVIEWED.name
+            ),
+            PhotoEntity(
+                id = 2L,
+                uriString = "content://media/2",
+                title = "DupExtra.jpg",
+                folderName = "Camera",
+                dateTakenEpochMs = 1_740_000_001_000L,
+                fileSizeBytes = 1_500_000L,
+                width = 4000,
+                height = 3000,
+                dHash = "1",
+                pHash = "1",
+                sharpnessScore = 75,
+                laplacianVariance = 180f,
+                exposureScore = 80,
+                framingScore = 80,
+                overallQualityScore = 78,
+                duplicateClusterId = "c1",
+                isBestShotInCluster = false,
+                category = PhotoCategory.LANDSCAPE.name,
+                triageStatus = TriageStatus.UNREVIEWED.name
+            ),
+            PhotoEntity(
+                id = 3L,
+                uriString = "content://media/3",
+                title = "Blurry.jpg",
+                folderName = "Camera",
+                dateTakenEpochMs = 1_740_000_002_000L,
+                fileSizeBytes = 500_000L,
+                width = 1920,
+                height = 1080,
+                dHash = "2",
+                pHash = "2",
+                sharpnessScore = 24,
+                laplacianVariance = 15f,
+                exposureScore = 60,
+                framingScore = 60,
+                overallQualityScore = 30,
+                category = PhotoCategory.BLURRY.name,
+                triageStatus = TriageStatus.UNREVIEWED.name
+            ),
+            PhotoEntity(
+                id = 4L,
+                uriString = "content://media/4",
+                title = "KeptScreenshot.png",
+                folderName = "Screenshots",
+                dateTakenEpochMs = 1_740_000_003_000L,
+                fileSizeBytes = 800_000L,
+                width = 1080,
+                height = 2400,
+                dHash = "3",
+                pHash = "3",
+                sharpnessScore = 90,
+                laplacianVariance = 200f,
+                exposureScore = 85,
+                framingScore = 85,
+                overallQualityScore = 88,
+                category = PhotoCategory.SCREENSHOT.name,
+                triageStatus = TriageStatus.KEEP.name
+            )
+        )
+        val summary = MaintenanceSummaryEvaluator.summarizeCleanableCandidates(samplePhotos)
+        assertEquals(2, summary.cleanableCount)
+        assertEquals(2_000_000L, summary.recoverableBytes)
+
+        // Execute worker directly via TestListenableWorkerBuilder
+        val worker = TestListenableWorkerBuilder<LibraryMaintenanceWorker>(context)
+            .build()
+        val result = worker.doWork()
+        assertEquals(androidx.work.ListenableWorker.Result.success(), result)
+
+        val updatedPrefs = BackgroundMaintenancePrefs.load(context)
+        assertTrue(updatedPrefs.lastRunEpochMs > 0L)
+        assertTrue(updatedPrefs.lastRunStatus.isNotBlank())
+
+        // Disabling schedule cancels periodic work cleanly
+        BackgroundMaintenanceScheduler.applySchedule(context, config.copy(enabled = false))
+        val cancelledInfos = workManager
+            .getWorkInfosForUniqueWork(BackgroundMaintenanceScheduler.UNIQUE_WORK_NAME)
+            .get()
+        assertTrue(cancelledInfos.all { it.state == WorkInfo.State.CANCELLED })
+    }
+
+    @Test
+    fun focusQueryVisionPromptParsingAndReadinessGatingWorkCorrectly() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LuminaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val dao = db.luminaDao()
+        val verifier = MediaIdentityVerifier(dao)
+        val cacheFile = File(context.filesDir, EncryptedMediaCache.VAULT_FILE_NAME)
+        cacheFile.delete()
+        val cache = EncryptedMediaCache(context)
+        cache.clearAnalysisCacheKeepKeys()
+        val scanner = MediaScannerEngine(cache)
+        val aiLayer = ByokAiAdapterLayer(context, cache)
+        val repository = LuminaRepository(context, dao, cache, scanner, aiLayer, verifier)
+
+        val samplePhoto = PhotoEntity(
+            uriString = "content://media/external/images/media/9010",
+            title = "IMG_YARD_9010.jpg",
+            folderName = "Camera",
+            dateTakenEpochMs = 1_750_000_000_000L,
+            fileSizeBytes = 1_800_000L,
+            width = 3000,
+            height = 4000,
+            dHash = "aabbccddeeff0011",
+            pHash = "1100ffeeddccbbaa",
+            sharpnessScore = 88,
+            laplacianVariance = 260f,
+            exposureScore = 84,
+            framingScore = 82,
+            overallQualityScore = 85,
+            ocrText = "EXISTING_OCR_TEXT",
+            sentimentalProtected = true,
+            category = PhotoCategory.LANDSCAPE.name
+        )
+        val insertedId = dao.insertPhotosIgnoreConflicts(listOf(samplePhoto)).first()
+        val savedPhoto = dao.getPhotoById(insertedId)!!
+
+        // 1. Focus prompt instructs the vision model to identify the target subject cleanly
+        val focusPrompt = aiLayer.buildMultimodalForensicPrompt(savedPhoto, focusQuery = "hose spigot")
+        assertTrue(focusPrompt.contains("hose spigot"))
+        assertTrue(focusPrompt.contains("matchesFocusQuery"))
+        assertTrue(focusPrompt.contains("focusMatchReason"))
+
+        // 2. Parsing a positive focus match merges focus keywords without wiping existing OCR or protection
+        val positiveFocusJson = JSONObject(
+            """
+            {
+              "category": "LANDSCAPE",
+              "screenshotSubType": "NONE",
+              "ocrText": "",
+              "aiDescription": "Brass outdoor hose spigot attached to exterior brick wall",
+              "semanticTags": "brick wall, brass valve, outdoor",
+              "junkConfidence": 0.25,
+              "junkReason": "Clear hardware reference photo",
+              "sentimentalProtected": false,
+              "matchesFocusQuery": true,
+              "focusMatchReason": "A brass outdoor hose spigot is clearly visible."
+            }
+            """.trimIndent()
+        )
+        val parsed = aiLayer.parseJsonToInspectionResult(
+            obj = positiveFocusJson,
+            photo = savedPhoto,
+            providerUsed = "NanoGPT (gpt-4o-mini)",
+            modelUsed = "gpt-4o-mini",
+            downscaledDim = "768px",
+            payloadBytes = 42_000,
+            tokenUsage = com.example.domain.ai.ParsedTokenUsage(200, 60, 260, TokenUsageSource.ACTUAL_FROM_PROVIDER),
+            fromCache = false,
+            requestSucceeded = true,
+            focusQuery = "hose spigot"
+        )
+        assertEquals(true, parsed.matchesFocusQuery)
+        assertEquals("EXISTING_OCR_TEXT", parsed.ocrText)
+        assertTrue(parsed.sentimentalProtected)
+        assertTrue(parsed.semanticTags.contains("hose", ignoreCase = true))
+        assertTrue(parsed.semanticTags.contains("spigot", ignoreCase = true))
+
+        // 3. LOCAL_ONLY mode never poisons cloud caches and honestly reports LOCAL_ONLY_MODE
+        val rule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule("hose spigot")
+        aiLayer.saveConfig(
+            AiAdapterConfig(
+                activeProfileId = "test_prof",
+                activeProfileName = "Test Profile",
+                activeProvider = AiProviderType.CUSTOM_OPENAI,
+                selectedModel = "gpt-4o-mini",
+                customEndpointUrl = "https://example.invalid/v1/chat/completions",
+                customApiKey = "sk-test-key",
+                privacyMode = com.example.domain.ai.PrivacyMode.LOCAL_ONLY
+            )
+        )
+        val localResult = aiLayer.inspectPhotoWithPolicies(savedPhoto, focusQuery = "hose spigot")
+        assertFalse(localResult.auditLog.requestSucceeded)
+        assertFalse(aiLayer.isPhotoFocusChecked(savedPhoto, "hose spigot"))
+        val localOutcome = repository.identifyPhotosForRuleSubject(rule, listOf(savedPhoto))
+        assertEquals(com.example.data.repository.RuleAiIdentificationStatus.LOCAL_ONLY_MODE, localOutcome.status)
+
+        // 4. Switching to HYBRID with no API key reports NEEDS_API_KEY
+        aiLayer.saveConfig(
+            AiAdapterConfig(
+                activeProfileId = "test_prof",
+                activeProfileName = "Test Profile",
+                activeProvider = AiProviderType.CUSTOM_OPENAI,
+                selectedModel = "gpt-4o-mini",
+                customEndpointUrl = "https://example.invalid/v1/chat/completions",
+                customApiKey = "",
+                privacyMode = com.example.domain.ai.PrivacyMode.HYBRID_SMART_TIER
+            )
+        )
+        val noKeyOutcome = repository.identifyPhotosForRuleSubject(rule, listOf(savedPhoto))
+        assertEquals(com.example.data.repository.RuleAiIdentificationStatus.NEEDS_API_KEY, noKeyOutcome.status)
+
+        // 5. Text-only model reports VISION_NOT_SUPPORTED cleanly
+        aiLayer.saveConfig(
+            AiAdapterConfig(
+                activeProfileId = "test_prof",
+                activeProfileName = "Test Profile",
+                activeProvider = AiProviderType.CUSTOM_OPENAI,
+                selectedModel = "deepseek-r1",
+                customEndpointUrl = "https://example.invalid/v1/chat/completions",
+                customApiKey = "sk-test-key",
+                privacyMode = com.example.domain.ai.PrivacyMode.HYBRID_SMART_TIER
+            )
+        )
+        val textOnlyOutcome = repository.identifyPhotosForRuleSubject(rule, listOf(savedPhoto))
+        assertEquals(com.example.data.repository.RuleAiIdentificationStatus.VISION_NOT_SUPPORTED, textOnlyOutcome.status)
+
+        db.close()
+    }
 }
+

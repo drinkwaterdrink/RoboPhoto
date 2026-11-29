@@ -21,6 +21,7 @@ import com.example.domain.ai.AiPrivacyPreview
 import com.example.domain.ai.AiProviderType
 import com.example.domain.ai.AiUsageSummary
 import com.example.domain.ai.AiWorkflowsAndUsageEngine
+import com.example.domain.ai.CloudVisionReadiness
 import com.example.domain.ai.NaturalLanguageCleanupPlan
 import com.example.domain.ai.PrivacyMode
 import com.example.domain.ai.UsageRangeOption
@@ -116,7 +117,8 @@ data class PendingSystemDeleteRequest(
     val pendingItems: List<PhotoEntity>,
     val partialDirectDeletedCount: Int,
     val partialDirectFreedBytes: Long,
-    val preFailedItems: List<FailedDeletionItem>
+    val preFailedItems: List<FailedDeletionItem>,
+    val partialDirectDeletedPhotoIds: Set<Long> = emptySet()
 )
 
 @Immutable
@@ -126,6 +128,16 @@ data class SprintSessionState(
     val targetCount: Int = 25,
     val completedCount: Int = 0,
     val recoveredBytesInSprint: Long = 0L
+)
+
+@Immutable
+data class AutomationAiProgress(
+    val isRunning: Boolean = false,
+    val ruleId: Long? = null,
+    val prompt: String = "",
+    val processed: Int = 0,
+    val total: Int = 0,
+    val matchedCount: Int = 0
 )
 
 /**
@@ -207,7 +219,7 @@ data class AiUsageState(
         activeModelLabel = "gpt-4o-mini"
     ),
     val encryptedCacheEntries: Int = 0,
-    val encryptedCacheHitRate: Int = 96,
+    val encryptedCacheHitRate: Int = 0,
     val encryptedCacheSizeBytes: Long = 0L,
     val securityStorageDescription: String = ""
 )
@@ -245,7 +257,15 @@ data class UiTransientState(
     val showCleanupReceipt: Boolean = false,
     val isSprintCompletionReceipt: Boolean = false,
     val activeNaturalCleanupPlan: NaturalLanguageCleanupPlan? = null,
-    val pendingPrivacyPreview: AiPrivacyPreview? = null
+    val pendingPrivacyPreview: AiPrivacyPreview? = null,
+    val automationAiProgress: AutomationAiProgress = AutomationAiProgress(),
+    val cloudVisionReadiness: CloudVisionReadiness = CloudVisionReadiness(
+        isReady = false,
+        isLocalOnlyMode = false,
+        hasApiKey = false,
+        supportsVision = true,
+        statusReason = ""
+    )
 )
 
 @Immutable
@@ -306,10 +326,18 @@ data class LuminaUiState(
     val homeSuggestions: List<AiHomeSuggestion> = emptyList(),
     val activeNaturalCleanupPlan: NaturalLanguageCleanupPlan? = null,
     val pendingPrivacyPreview: AiPrivacyPreview? = null,
+    val automationAiProgress: AutomationAiProgress = AutomationAiProgress(),
+    val cloudVisionReadiness: CloudVisionReadiness = CloudVisionReadiness(
+        isReady = false,
+        isLocalOnlyMode = false,
+        hasApiKey = false,
+        supportsVision = true,
+        statusReason = ""
+    ),
     val customReviewSetTitle: String? = null,
     val customReviewSetPhotos: List<PhotoEntity>? = null,
     val encryptedCacheEntries: Int = 0,
-    val encryptedCacheHitRate: Int = 96,
+    val encryptedCacheHitRate: Int = 0,
     val encryptedCacheSizeBytes: Long = 0L,
     val securityStorageDescription: String = "",
     val searchQuery: String = "",
@@ -385,10 +413,22 @@ class LuminaViewModel(
     private val _isSprintCompletionReceipt = MutableStateFlow(false)
     private val _activeNaturalCleanupPlan = MutableStateFlow<NaturalLanguageCleanupPlan?>(null)
     private val _pendingPrivacyPreview = MutableStateFlow<AiPrivacyPreview?>(null)
+    private val _automationAiProgress = MutableStateFlow(AutomationAiProgress())
     private val _customReviewSetTitle = MutableStateFlow<String?>(null)
     private val _customReviewSetPhotos = MutableStateFlow<List<PhotoEntity>?>(null)
 
+    private sealed interface PendingPrivacyAiAction {
+        data object BatchUnreviewed : PendingPrivacyAiAction
+        data class RuleSubjectIdentify(
+            val rule: CleanupRuleEntity,
+            val candidates: List<PhotoEntity>
+        ) : PendingPrivacyAiAction
+    }
+
+    private var pendingPrivacyAiAction: PendingPrivacyAiAction? = null
     private var sprintTimerJob: Job? = null
+    private var ocrPassJob: Job? = null
+    private var automationAiJob: Job? = null
     private val libraryRevisionSequence = AtomicLong(0L)
     private val libraryDerivationCounter = AtomicInteger(0)
 
@@ -572,7 +612,8 @@ class LuminaViewModel(
         val showReceipt: Boolean,
         val sprintReceipt: Boolean,
         val activeCleanupPlan: NaturalLanguageCleanupPlan?,
-        val pendingPrivacy: AiPrivacyPreview?
+        val pendingPrivacy: AiPrivacyPreview?,
+        val automationProgress: AutomationAiProgress
     )
 
     /**
@@ -592,17 +633,18 @@ class LuminaViewModel(
             combine(_pendingSystemDelete, _lastDeletionResult, _showCleanupReceipt) { pd, ldr, sr ->
                 Triple(pd, ldr, sr)
             },
-            combine(_isSprintCompletionReceipt, _activeNaturalCleanupPlan, _pendingPrivacyPreview) { scr, ncp, pp ->
-                Triple(scr, ncp, pp)
+            combine(_isSprintCompletionReceipt, _activeNaturalCleanupPlan, _pendingPrivacyPreview, _automationAiProgress) { scr, ncp, pp, prog ->
+                Pair(Triple(scr, ncp, pp), prog)
             }
-        ) { delTriple, planTriple ->
+        ) { delTriple, planPair ->
             ModalStateSlice(
                 pendingDelete = delTriple.first,
                 lastDeleteResult = delTriple.second,
                 showReceipt = delTriple.third,
-                sprintReceipt = planTriple.first,
-                activeCleanupPlan = planTriple.second,
-                pendingPrivacy = planTriple.third
+                sprintReceipt = planPair.first.first,
+                activeCleanupPlan = planPair.first.second,
+                pendingPrivacy = planPair.first.third,
+                automationProgress = planPair.second
             )
         }
     ) { filterSlice, modalSlice ->
@@ -617,7 +659,9 @@ class LuminaViewModel(
             showCleanupReceipt = modalSlice.showReceipt,
             isSprintCompletionReceipt = modalSlice.sprintReceipt,
             activeNaturalCleanupPlan = modalSlice.activeCleanupPlan,
-            pendingPrivacyPreview = modalSlice.pendingPrivacy
+            pendingPrivacyPreview = modalSlice.pendingPrivacy,
+            automationAiProgress = modalSlice.automationProgress,
+            cloudVisionReadiness = repository.evaluateCloudVisionReadiness()
         )
     }.stateIn(
         scope = viewModelScope,
@@ -656,6 +700,8 @@ class LuminaViewModel(
             homeSuggestions = lib.homeSuggestions,
             activeNaturalCleanupPlan = transient.activeNaturalCleanupPlan,
             pendingPrivacyPreview = transient.pendingPrivacyPreview,
+            automationAiProgress = transient.automationAiProgress,
+            cloudVisionReadiness = transient.cloudVisionReadiness,
             customReviewSetTitle = session.customReviewSetTitle,
             customReviewSetPhotos = session.customReviewSetPhotos,
             encryptedCacheEntries = ai.encryptedCacheEntries,
@@ -810,6 +856,16 @@ class LuminaViewModel(
             _isScanning.value = true
             repository.ensureSeededAndScanned()
             _isScanning.value = false
+            schedulePendingLocalOcrPass()
+        }
+    }
+
+    private fun schedulePendingLocalOcrPass(limit: Int = 24) {
+        ocrPassJob?.cancel()
+        ocrPassJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repository.runPendingLocalOcrPass(limit = limit)
+            }
         }
     }
 
@@ -888,6 +944,7 @@ class LuminaViewModel(
                 repository.rescanAndClusterLibrary()
             }
             _isScanning.value = false
+            schedulePendingLocalOcrPass()
             val totalNow = uiState.value.allPhotos.size
             _statusMessage.value = if (newCount > 0) {
                 "Added $newCount new item(s) • $totalNow total in library."
@@ -923,12 +980,24 @@ class LuminaViewModel(
             _statusMessage.value = "Importing ${uris.size} item(s)..."
             val count = repository.importPhotosFromPicker(uris)
             _isScanning.value = false
+            schedulePendingLocalOcrPass()
             _statusMessage.value = "Imported $count photo(s)/video(s)."
         }
     }
 
-    fun skipPhotoInReview(photo: PhotoEntity) {
-        _skippedPhotoIds.value = _skippedPhotoIds.value + photo.id
+    fun skipPhotoInReview(photo: PhotoEntity, deckPhotoIds: List<Long> = emptyList()) {
+        val nextSkipped = _skippedPhotoIds.value + photo.id
+        if (deckPhotoIds.isNotEmpty() && deckPhotoIds.all { it in nextSkipped }) {
+            // Wrap cleanly around skipped items so Skip never stalls on a frozen card
+            _skippedPhotoIds.value = if (deckPhotoIds.size > 1) setOf(photo.id) else emptySet()
+            _statusMessage.value = if (deckPhotoIds.size > 1) {
+                "Wrapped back to skipped items in this queue."
+            } else {
+                "Only 1 item remaining in this queue."
+            }
+        } else {
+            _skippedPhotoIds.value = nextSkipped
+        }
     }
 
     fun clearSkippedPhotos() {
@@ -955,7 +1024,7 @@ class LuminaViewModel(
             if (targetStatus == TriageStatus.TRASH_VAULT) {
                 _sessionSavedBytes.value += photo.fileSizeBytes
                 _sessionMovedToBinCount.value += 1
-            } else if (targetStatus == TriageStatus.KEEP) {
+            } else if (targetStatus == TriageStatus.KEEP || targetStatus == TriageStatus.FAVORITE_ARCHIVE) {
                 _sessionKeptCount.value += 1
             }
 
@@ -1111,10 +1180,25 @@ class LuminaViewModel(
                         pendingItems = outcome.pendingItems,
                         partialDirectDeletedCount = outcome.partialDirectDeletedCount,
                         partialDirectFreedBytes = outcome.partialDirectFreedBytes,
-                        preFailedItems = outcome.preFailedItems
+                        preFailedItems = outcome.preFailedItems,
+                        partialDirectDeletedPhotoIds = outcome.partialDirectDeletedPhotoIds
                     )
                 }
             }
+        }
+    }
+
+    fun removeUnremovableBinReferences(failedItems: List<FailedDeletionItem>) {
+        val targetIds = failedItems
+            .filter { it.isReadOnlyReference || it.isMissingSource }
+            .map { it.photoId }
+            .toSet()
+        if (targetIds.isEmpty()) return
+        val targets = uiState.value.vaultPhotos.filter { it.id in targetIds }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            val result = repository.removeUnremovableReferencesFromBin(targets)
+            applyDeletionResultBanner(result)
         }
     }
 
@@ -1128,7 +1212,8 @@ class LuminaViewModel(
                 systemDialogConfirmedOk = confirmedOk,
                 partialDirectDeletedCount = pending.partialDirectDeletedCount,
                 partialDirectFreedBytes = pending.partialDirectFreedBytes,
-                preFailedItems = pending.preFailedItems
+                preFailedItems = pending.preFailedItems,
+                partialDirectDeletedPhotoIds = pending.partialDirectDeletedPhotoIds
             )
             applyDeletionResultBanner(finalResult)
         }
@@ -1136,8 +1221,12 @@ class LuminaViewModel(
 
     private fun applyDeletionResultBanner(result: DeletionResult) {
         _lastDeletionResult.value = result
-        if (result.confirmedDeletedCount > 0) {
-            // Prune any undo history records referencing permanently deleted photo IDs
+        if (result.confirmedDeletedPhotoIds.isNotEmpty()) {
+            val deletedIds = result.confirmedDeletedPhotoIds
+            _undoHistory.value = _undoHistory.value.filterNot { rec ->
+                rec.photoIds.any { it in deletedIds }
+            }
+        } else if (result.confirmedDeletedCount > 0 || result.referenceRemovedCount > 0) {
             val remainingIds = uiState.value.allPhotos.map { it.id }.toSet()
             _undoHistory.value = _undoHistory.value.filter { rec ->
                 rec.photoIds.all { it in remainingIds }
@@ -1146,10 +1235,12 @@ class LuminaViewModel(
         _statusMessage.value = when {
             result.confirmedDeletedCount > 0 && result.failedCount == 0 ->
                 "${formatBytes(result.confirmedFreedBytes)} actually recovered (${result.confirmedDeletedCount} item(s) permanently deleted)."
+            result.referenceRemovedCount > 0 && result.confirmedDeletedCount == 0 && result.failedCount == 0 ->
+                "Removed ${result.referenceRemovedCount} Photo Picker / missing reference(s) from RoboPhoto Review Bin."
             result.confirmedDeletedCount > 0 && result.failedCount > 0 ->
                 "${formatBytes(result.confirmedFreedBytes)} actually recovered (${result.confirmedDeletedCount} deleted). ${result.failedCount} item(s) remain safely in Review Bin."
             else ->
-                "No items were deleted (${result.failedCount} item(s) retained safely in Review Bin)."
+                "Could not delete ${result.failedCount} item(s) from device storage; see Review Bin details."
         }
     }
 
@@ -1248,7 +1339,25 @@ class LuminaViewModel(
         if (prompt.isBlank()) return
         viewModelScope.launch {
             val created = repository.addNaturalLanguageRule(prompt)
-            _statusMessage.value = "Saved automation: ${created.title}"
+            val eval = NaturalLanguageRuleEngine.evaluateRule(created, uiState.value.allPhotos)
+            val unchecked = if (created.requiredKeywordsCsv.isNotBlank()) {
+                repository.filterUncheckedRuleCandidates(created.rawNaturalPrompt, eval.unmatchedStructuralCandidates)
+            } else {
+                emptyList()
+            }
+            val readiness = repository.evaluateCloudVisionReadiness()
+            when {
+                created.requiredKeywordsCsv.isNotBlank() && unchecked.isNotEmpty() && readiness.isReady -> {
+                    _statusMessage.value = "Saved automation: ${created.title}"
+                    requestRuleAiIdentification(created)
+                }
+                created.requiredKeywordsCsv.isNotBlank() && unchecked.isNotEmpty() && !readiness.isReady && eval.matchedForCleanup.isEmpty() -> {
+                    _statusMessage.value = "Saved \"${created.title}\" (0 local matches). ${readiness.statusReason}"
+                }
+                else -> {
+                    _statusMessage.value = "Saved automation: ${created.title}"
+                }
+            }
         }
     }
 
@@ -1282,7 +1391,131 @@ class LuminaViewModel(
         viewModelScope.launch {
             val created = repository.addNaturalLanguageRule(plan.rawPrompt)
             _activeNaturalCleanupPlan.value = null
-            _statusMessage.value = "Saved automation: ${created.title}"
+            val eval = NaturalLanguageRuleEngine.evaluateRule(created, uiState.value.allPhotos)
+            val unchecked = if (created.requiredKeywordsCsv.isNotBlank()) {
+                repository.filterUncheckedRuleCandidates(created.rawNaturalPrompt, eval.unmatchedStructuralCandidates)
+            } else {
+                emptyList()
+            }
+            val readiness = repository.evaluateCloudVisionReadiness()
+            if (created.requiredKeywordsCsv.isNotBlank() && unchecked.isNotEmpty() && readiness.isReady) {
+                _statusMessage.value = "Saved automation: ${created.title}"
+                requestRuleAiIdentification(created)
+            } else {
+                _statusMessage.value = "Saved automation: ${created.title}"
+            }
+        }
+    }
+
+    fun countUncheckedCandidatesForRule(
+        rulePrompt: String,
+        unmatchedStructuralCandidates: List<PhotoEntity>
+    ): Int {
+        if (rulePrompt.isBlank() || unmatchedStructuralCandidates.isEmpty()) return 0
+        return repository.filterUncheckedRuleCandidates(rulePrompt, unmatchedStructuralCandidates).size
+    }
+
+    fun requestPromptAiIdentification(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return
+        val parsedRule = NaturalLanguageRuleEngine.parseNaturalLanguageToRule(clean)
+        requestRuleAiIdentification(parsedRule)
+    }
+
+    fun requestRuleAiIdentification(rule: CleanupRuleEntity) {
+        if (_automationAiProgress.value.isRunning) {
+            _statusMessage.value = "AI identification is already running (${_automationAiProgress.value.processed}/${_automationAiProgress.value.total})."
+            return
+        }
+        val eval = NaturalLanguageRuleEngine.evaluateRule(rule, uiState.value.allPhotos)
+        val structural = eval.unmatchedStructuralCandidates
+        if (structural.isEmpty()) {
+            _statusMessage.value = if (eval.matchedForCleanup.isNotEmpty()) {
+                "Found ${eval.matchedForCleanup.size} matching item(s) for \"${rule.title}\"."
+            } else {
+                "No candidate photos match this rule's filters."
+            }
+            return
+        }
+        val unchecked = repository.filterUncheckedRuleCandidates(rule.rawNaturalPrompt, structural)
+        if (unchecked.isEmpty()) {
+            _statusMessage.value = "All ${structural.size} candidate item(s) were already AI-checked for \"${rule.rawNaturalPrompt}\"."
+            return
+        }
+
+        val readiness = repository.evaluateCloudVisionReadiness()
+        if (!readiness.isReady) {
+            _statusMessage.value = readiness.statusReason
+            return
+        }
+
+        val cfg = _aiConfig.value
+        if (!cfg.skipPrivacyPreviewDialog) {
+            pendingPrivacyAiAction = PendingPrivacyAiAction.RuleSubjectIdentify(
+                rule = rule,
+                candidates = unchecked
+            )
+            _pendingPrivacyPreview.value = repository.aiAdapterLayer.buildPrivacyPreview(
+                photos = unchecked,
+                config = cfg,
+                maxBatchSize = 40
+            )
+        } else {
+            executeRuleAiIdentification(rule, unchecked)
+        }
+    }
+
+    fun cancelAutomationAiIdentification() {
+        automationAiJob?.cancel()
+        automationAiJob = null
+        _automationAiProgress.value = AutomationAiProgress()
+        _statusMessage.value = "Stopped AI identification."
+    }
+
+    private fun executeRuleAiIdentification(
+        rule: CleanupRuleEntity,
+        candidates: List<PhotoEntity>
+    ) {
+        automationAiJob?.cancel()
+        val batchCount = minOf(40, candidates.size)
+        automationAiJob = viewModelScope.launch {
+            _automationAiProgress.value = AutomationAiProgress(
+                isRunning = true,
+                ruleId = rule.id.takeIf { it > 0L },
+                prompt = rule.rawNaturalPrompt,
+                processed = 0,
+                total = batchCount,
+                matchedCount = 0
+            )
+            _statusMessage.value = "AI identifying \"${rule.rawNaturalPrompt}\" across $batchCount photo(s)..."
+            try {
+                val outcome = repository.identifyPhotosForRuleSubject(
+                    rule = rule,
+                    structuralCandidates = candidates,
+                    maxBatchSize = 40
+                ) { processed, total, matched ->
+                    _automationAiProgress.value = AutomationAiProgress(
+                        isRunning = true,
+                        ruleId = rule.id.takeIf { it > 0L },
+                        prompt = rule.rawNaturalPrompt,
+                        processed = processed,
+                        total = total,
+                        matchedCount = matched
+                    )
+                }
+                _statusMessage.value = outcome.statusMessage
+                // Refresh open NaturalLanguageCleanupPlanSheet if it matches this prompt
+                val openPlan = _activeNaturalCleanupPlan.value
+                if (openPlan != null && openPlan.rawPrompt.equals(rule.rawNaturalPrompt, ignoreCase = true)) {
+                    val refreshedPhotos = uiState.value.allPhotos
+                    _activeNaturalCleanupPlan.value = AiWorkflowsAndUsageEngine.generateCleanupPlan(
+                        naturalQuery = openPlan.rawPrompt,
+                        allPhotos = refreshedPhotos
+                    )
+                }
+            } finally {
+                _automationAiProgress.value = AutomationAiProgress()
+            }
         }
     }
 
@@ -1340,6 +1573,7 @@ class LuminaViewModel(
         val cfg = _aiConfig.value
         val hasKey = repository.hasSecretKeyFor(cfg.activeProvider) || cfg.customApiKey.isNotBlank()
         if (cfg.privacyMode != PrivacyMode.LOCAL_ONLY && hasKey && !cfg.skipPrivacyPreviewDialog) {
+            pendingPrivacyAiAction = PendingPrivacyAiAction.BatchUnreviewed
             _pendingPrivacyPreview.value = repository.aiAdapterLayer.buildPrivacyPreview(
                 photos = unreviewed,
                 config = cfg,
@@ -1352,9 +1586,12 @@ class LuminaViewModel(
 
     fun dismissPrivacyPreview() {
         _pendingPrivacyPreview.value = null
+        pendingPrivacyAiAction = null
     }
 
     fun confirmPrivacyPreviewAndAnalyze(rememberConsent: Boolean = false) {
+        val action = pendingPrivacyAiAction
+        pendingPrivacyAiAction = null
         _pendingPrivacyPreview.value = null
         if (rememberConsent) {
             val updatedCfg = _aiConfig.value.copy(skipPrivacyPreviewDialog = true)
@@ -1363,7 +1600,12 @@ class LuminaViewModel(
                 _aiConfig.value = updatedCfg
             }
         }
-        runBatchByokAiPass()
+        when (action) {
+            is PendingPrivacyAiAction.RuleSubjectIdentify ->
+                executeRuleAiIdentification(action.rule, action.candidates)
+            else ->
+                runBatchByokAiPass()
+        }
     }
 
     fun runBatchByokAiPass() {
@@ -1431,6 +1673,20 @@ class LuminaViewModel(
         )
     }
 
+    suspend fun testNanoGptEmbeddingConnection(
+        model: com.example.domain.ai.DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ): com.example.domain.ai.EmbeddingConnectionTestOutcome {
+        return repository.testNanoGptEmbeddingConnection(
+            model = model,
+            modelIdOverride = modelIdOverride,
+            rawEndpoint = rawEndpoint,
+            apiKeyOverride = apiKeyOverride
+        )
+    }
+
     private fun buildSmartBatches(activePhotos: List<PhotoEntity>): List<SmartCleanupBatch> {
         val unreviewed = activePhotos.filter { it.triageStatusEnum == TriageStatus.UNREVIEWED }
 
@@ -1470,13 +1726,14 @@ class LuminaViewModel(
                 it.screenshotSubTypeEnum.isImportantDefault
         }
 
-        val dupGroupPhotos = if (exactDuplicates.isNotEmpty()) exactDuplicates else allDuplicateExtras
+        // Strict disjoint split: exactDuplicates stay in Duplicates; all other cluster extras live exclusively in Similar Photos
+        val dupGroupPhotos = exactDuplicates
 
         return listOfNotNull(
             SmartCleanupBatch(
                 id = "queue_duplicates",
                 title = "Duplicates",
-                subtitle = "${dupGroupPhotos.size} extra shots • Best shots safely kept",
+                subtitle = "${dupGroupPhotos.size} exact extras • Best shots safely kept",
                 badgeText = formatBytes(dupGroupPhotos.sumOf { it.fileSizeBytes }),
                 spineColorHex = 0xFF168BFF,
                 photos = dupGroupPhotos,

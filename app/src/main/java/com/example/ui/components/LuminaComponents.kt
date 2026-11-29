@@ -53,7 +53,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOutMap
@@ -1331,13 +1331,13 @@ fun FullscreenZoomablePhotoDialog(
                             IconButton(
                                 onClick = onUndoLast,
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .background(CharcoalSurface.copy(alpha = 0.88f))
                                     .testTag("fullscreen_photo_undo_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Undo,
+                                    imageVector = Icons.AutoMirrored.Filled.Undo,
                                     contentDescription = "Undo last decision",
                                     tint = KeepEmerald,
                                     modifier = Modifier.size(19.dp)
@@ -1356,7 +1356,7 @@ fun FullscreenZoomablePhotoDialog(
                                 }
                             },
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(44.dp)
                                 .clip(CircleShape)
                                 .background(CharcoalSurface.copy(alpha = 0.88f))
                                 .testTag("fullscreen_photo_zoom_toggle")
@@ -1376,7 +1376,7 @@ fun FullscreenZoomablePhotoDialog(
                                     onInspectDetails()
                                 },
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .background(CharcoalSurface.copy(alpha = 0.88f))
                                     .testTag("fullscreen_photo_details_button")
@@ -1393,7 +1393,7 @@ fun FullscreenZoomablePhotoDialog(
                         IconButton(
                             onClick = onDismiss,
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(44.dp)
                                 .clip(CircleShape)
                                 .background(CharcoalSurface.copy(alpha = 0.88f))
                                 .testTag("fullscreen_photo_close_button")

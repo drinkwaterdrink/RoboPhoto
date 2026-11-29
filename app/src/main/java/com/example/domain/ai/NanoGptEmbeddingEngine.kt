@@ -122,7 +122,15 @@ data class EmbeddingTestProbeResult(
     val sharedTextImageSpaceVerified: Boolean = false,
     val updatedCapabilities: EmbeddingCapabilities? = null,
     val fallbackArchitectureStatus: String = "Active (Local Visual + GLM/NanoGPT Semantic + Local dHash/pHash + Local Faces)",
-    val errorDetail: String? = null
+    val errorDetail: String? = null,
+    val endpointTested: String = "",
+    val catalogReachable: Boolean? = null,
+    val catalogModelCount: Int = 0
+)
+
+data class EmbeddingConnectionTestOutcome(
+    val probeResult: EmbeddingTestProbeResult,
+    val refreshedCatalog: EmbeddingModelCatalogResult? = null
 )
 
 /**
@@ -799,7 +807,87 @@ class NanoGptMultimodalEmbeddingBackend(
             imageEmbeddingSucceeded = imageSucceeded,
             actualImageDimensions = actualImageDim,
             sharedTextImageSpaceVerified = sharedSpaceVerified,
-            updatedCapabilities = updatedCaps
+            updatedCapabilities = updatedCaps,
+            endpointTested = resolveEmbeddingsPostUrl(rawEndpoint)
+        )
+    }
+
+    /**
+     * Full embedding connection test triggered by `[Test Connection]` in Settings -> AI -> Semantic Index.
+     * 1. Verifies GET `/api/v1/embedding-models` reachability and refreshes model metadata.
+     * 2. Probes POST `/api/v1/embeddings` with `TEST_PROBE_TEXT` for the selected embedding model.
+     * 3. Never uploads or accesses user media.
+     */
+    suspend fun testEmbeddingConnection(
+        model: DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        apiKey: String,
+        rawEndpoint: String = ""
+    ): EmbeddingConnectionTestOutcome = withContext(Dispatchers.IO) {
+        val targetModelId = (model?.id ?: modelIdOverride).trim().ifEmpty { "jina-clip-v1" }
+        val catalogStartMs = System.currentTimeMillis()
+        val catalog = fetchEmbeddingModelsCatalog(
+            rawEndpoint = rawEndpoint,
+            apiKey = apiKey,
+            forceRefresh = true
+        )
+        val catalogReachable = catalog.errorMessage == null && catalog.models.isNotEmpty()
+        val resolvedModel = catalog.models.firstOrNull {
+            it.id.equals(targetModelId, ignoreCase = true)
+        } ?: model
+
+        if (apiKey.isBlank()) {
+            val latency = (System.currentTimeMillis() - catalogStartMs).coerceAtLeast(1L)
+            return@withContext EmbeddingConnectionTestOutcome(
+                probeResult = EmbeddingTestProbeResult(
+                    succeeded = false,
+                    modelId = targetModelId,
+                    headline = if (catalogReachable) {
+                        "Catalog Reachable (${catalog.models.size} models) • API Key Required"
+                    } else {
+                        "API Key Required"
+                    },
+                    textEmbeddingSucceeded = false,
+                    expectedDimensions = resolvedModel?.capabilities?.dimensions
+                        ?: if (targetModelId.contains("jina-clip", ignoreCase = true)) 768 else 0,
+                    actualTextDimensions = 0,
+                    dimensionsMatched = false,
+                    latencyMs = latency,
+                    imageModalityTested = false,
+                    errorDetail = "Enter your NanoGPT API key (in a NanoGPT preset or Embedding API Key) to test POST /api/v1/embeddings.",
+                    endpointTested = resolveEmbeddingsPostUrl(rawEndpoint),
+                    catalogReachable = catalogReachable,
+                    catalogModelCount = catalog.models.size
+                ),
+                refreshedCatalog = if (catalog.models.isNotEmpty() || catalog.errorMessage != null) catalog else null
+            )
+        }
+
+        val probe = testEmbeddingModel(
+            model = resolvedModel,
+            modelIdOverride = targetModelId,
+            apiKey = apiKey,
+            rawEndpoint = rawEndpoint
+        )
+        val finalHeadline = when {
+            probe.succeeded -> "Connected • ${probe.headline}"
+            catalogReachable -> "Catalog Connected • ${probe.headline}"
+            else -> probe.headline
+        }
+        val combinedError = listOfNotNull(
+            probe.errorDetail,
+            catalog.errorMessage?.takeIf { !probe.succeeded }
+        ).distinct().joinToString(" • ").ifBlank { null }
+
+        EmbeddingConnectionTestOutcome(
+            probeResult = probe.copy(
+                headline = finalHeadline,
+                endpointTested = resolveEmbeddingsPostUrl(rawEndpoint),
+                catalogReachable = catalogReachable,
+                catalogModelCount = catalog.models.size,
+                errorDetail = combinedError
+            ),
+            refreshedCatalog = if (catalog.models.isNotEmpty() || catalog.errorMessage != null) catalog else null
         )
     }
 

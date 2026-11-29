@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer segmented aperture silhouette inside 66dp adaptive safe zone (center 54,54; outer r=27) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,27 C61.2,27 67.8,29.8 72.7,34.4 L61.5,38.8 A16,16 0 0,0 44.5,41.2 L42.1,29.7 A27,27 0 0,1 54,27 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M75.5,37.3 C79.1,41.9 81,47.7 81,54 C81,55.2 80.9,56.4 80.8,57.5 L69.8,52.2 A16,16 0 0,0 64.2,41.6 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M79.9,61.2 C77.8,68.8 72.4,75.1 65.4,78.5 L61.0,67.3 A16,16 0 0,0 69.8,56.0 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M61.6,79.9 C59.2,80.6 56.6,81 54,81 C46.8,81 40.2,78.2 35.3,73.6 L46.5,69.2 A16,16 0 0,0 63.5,66.8 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M32.5,70.7 C28.9,66.1 27,60.3 27,54 C27,52.8 27.1,51.6 27.2,50.5 L38.2,55.8 A16,16 0 0,0 43.8,66.4 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M28.1,46.8 C30.2,39.2 35.6,32.9 42.6,29.5 L47.0,40.7 A16,16 0 0,0 38.2,52.0 Z" />
+    <!-- Center visor ring & two robot optic eyes -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M45,48.5 L63,48.5 A5.5,5.5 0 0,1 68.5,54 A5.5,5.5 0 0,1 63,59.5 L45,59.5 A5.5,5.5 0 0,1 39.5,54 A5.5,5.5 0 0,1 45,48.5 Z M47.5,51.2 A2.8,2.8 0 1,0 47.5,56.8 A2.8,2.8 0 1,0 47.5,51.2 Z M60.5,51.2 A2.8,2.8 0 1,0 60.5,56.8 A2.8,2.8 0 1,0 60.5,51.2 Z"
+        android:fillType="evenOdd" />
+</vector>

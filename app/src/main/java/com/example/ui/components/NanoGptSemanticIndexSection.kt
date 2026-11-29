@@ -57,6 +57,15 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+
 /**
  * Settings -> AI -> Semantic Index
  *
@@ -66,8 +75,9 @@ import com.example.ui.theme.TextSecondary
  * 2. Conservative capability display (`Image API: Unconfirmed / Confirmed / Unsupported`).
  * 3. Dual-Index Architecture toggle (Visual Vector from raw pixels + Semantic Vector from
  *    compact normalized semantic description via NanoGPT).
- * 4. `[Test Embedding Model]` button that embeds a small known text, validates dimension,
- *    records latency, and never uploads user media.
+ * 4. `[Test Connection]` & `[Test Model]` actions that verify `/api/v1/embedding-models`
+ *    reachability, embed a small known text, validate dimension, record latency, and never
+ *    upload user media.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -76,6 +86,9 @@ fun NanoGptSemanticIndexSection(
     onSelectEmbeddingModel: (String) -> Unit,
     dualIndexEnabled: Boolean,
     onToggleDualIndex: (Boolean) -> Unit,
+    embeddingApiKey: String = "",
+    onEmbeddingApiKeyChange: (String) -> Unit = {},
+    hasInheritedNanoGptKey: Boolean = false,
     isFetchingEmbeddingModels: Boolean,
     embeddingCatalogResult: EmbeddingModelCatalogResult?,
     isEmbeddingDropdownExpanded: Boolean,
@@ -83,8 +96,10 @@ fun NanoGptSemanticIndexSection(
     onRefreshEmbeddingCatalog: (Boolean) -> Unit,
     isTestingEmbeddingModel: Boolean,
     embeddingTestResult: EmbeddingTestProbeResult?,
-    onTestEmbeddingModelClick: () -> Unit
+    onTestEmbeddingModelClick: () -> Unit,
+    onTestEmbeddingConnectionClick: () -> Unit = onTestEmbeddingModelClick
 ) {
+    var showEmbeddingKeyPlaintext by remember { mutableStateOf(false) }
     val selectedCatalogItem: DiscoveredEmbeddingModel? = embeddingCatalogResult?.models?.firstOrNull {
         it.id.equals(selectedEmbeddingModel.trim(), ignoreCase = true)
     }
@@ -437,35 +452,140 @@ fun NanoGptSemanticIndexSection(
                 }
             }
 
-            HorizontalDivider(color = CardBorderSlate)
-
-            // [Test Embedding Model] Button & Structured Result
-            OutlinedButton(
-                onClick = onTestEmbeddingModelClick,
-                enabled = !isTestingEmbeddingModel,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, SpineEmerald.copy(alpha = 0.65f)),
+            OutlinedTextField(
+                value = embeddingApiKey,
+                onValueChange = onEmbeddingApiKeyChange,
+                label = { Text("NanoGPT Embedding API Key (Optional Override)") },
+                placeholder = {
+                    Text(
+                        if (hasInheritedNanoGptKey) {
+                            "Using NanoGPT preset / Secrets key"
+                        } else {
+                            "Enter NanoGPT key if active preset is another provider"
+                        }
+                    )
+                },
+                singleLine = true,
+                visualTransformation = if (showEmbeddingKeyPlaintext) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showEmbeddingKeyPlaintext = !showEmbeddingKeyPlaintext },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showEmbeddingKeyPlaintext) {
+                                Icons.Filled.VisibilityOff
+                            } else {
+                                Icons.Filled.Visibility
+                            },
+                            contentDescription = if (showEmbeddingKeyPlaintext) {
+                                "Hide Embedding API Key"
+                            } else {
+                                "Show Embedding API Key"
+                            },
+                            tint = TextSecondary
+                        )
+                    }
+                },
+                supportingText = {
+                    val keyNote = when {
+                        embeddingApiKey.isNotBlank() ->
+                            "Using dedicated encrypted embedding key (${com.example.data.security.EncryptedMediaCache.maskApiKey(embeddingApiKey)})."
+                        hasInheritedNanoGptKey ->
+                            "Using NanoGPT key from your saved NanoGPT preset or Secrets Panel."
+                        else ->
+                            "Needed for live NanoGPT POST /api/v1/embeddings calls when active preset is non-NanoGPT."
+                    }
+                    Text(
+                        text = keyNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (embeddingApiKey.isNotBlank() || hasInheritedNanoGptKey) SpineEmerald else TextSecondary
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("test_embedding_model_button")
+                    .testTag("embedding_api_key_input")
+            )
+
+            HorizontalDivider(color = CardBorderSlate)
+
+            // [Test Connection] & [Test Model] Buttons + Structured Result
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (isTestingEmbeddingModel) {
-                    CircularProgressIndicator(
-                        color = SpineEmerald,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("Testing Embedding Model...", color = SpineEmerald, fontWeight = FontWeight.Bold)
-                } else {
+                OutlinedButton(
+                    onClick = onTestEmbeddingConnectionClick,
+                    enabled = !isTestingEmbeddingModel,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SpineCyan.copy(alpha = 0.7f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("test_embedding_connection_button")
+                ) {
+                    if (isTestingEmbeddingModel) {
+                        CircularProgressIndicator(
+                            color = SpineCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Testing...",
+                            color = SpineCyan,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = null,
+                            tint = SpineCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Test Connection",
+                            color = SpineCyan,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onTestEmbeddingModelClick,
+                    enabled = !isTestingEmbeddingModel,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SpineEmerald.copy(alpha = 0.65f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("test_embedding_model_button")
+                ) {
                     Icon(
-                        imageVector = Icons.Filled.CheckCircle,
+                        imageVector = Icons.Filled.Storage,
                         contentDescription = null,
                         tint = SpineEmerald,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Text("Test Embedding Model", color = SpineEmerald, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Test Model",
+                        color = SpineEmerald,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
@@ -509,6 +629,26 @@ fun NanoGptSemanticIndexSection(
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )
+                        if (probe.endpointTested.isNotBlank()) {
+                            Text(
+                                text = "Endpoint: ${probe.endpointTested}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        probe.catalogReachable?.let { reachable ->
+                            Text(
+                                text = if (reachable) {
+                                    "Catalog: Connected (${probe.catalogModelCount} embedding models available)"
+                                } else {
+                                    "Catalog: Unavailable"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (reachable) SpineCyan else SpineAmber
+                            )
+                        }
                         Text(
                             text = if (probe.textEmbeddingSucceeded) {
                                 "Text Embedding: Verified (${probe.actualTextDimensions} dimensions${if (probe.dimensionsMatched) " ✓" else ", expected ${probe.expectedDimensions}"})"

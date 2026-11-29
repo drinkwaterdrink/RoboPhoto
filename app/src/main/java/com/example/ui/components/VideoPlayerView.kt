@@ -3,11 +3,10 @@ package com.example.ui.components
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.util.LruCache
-import android.widget.VideoView
+import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,14 +28,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +46,15 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -462,6 +473,7 @@ fun IntegratedVideoPlayer(
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 private fun VideoPlayerSurface(
     photo: PhotoEntity,
@@ -472,6 +484,7 @@ private fun VideoPlayerSurface(
     onToggleFullscreen: () -> Unit
 ) {
     val identityKey = photo.stableIdentityKey
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var isPlaying by remember(identityKey) { mutableStateOf(autoPlay) }
@@ -484,43 +497,71 @@ private fun VideoPlayerSurface(
     var currentPosMs by remember(identityKey) { mutableIntStateOf(0) }
     var isUserScrubbing by remember(identityKey) { mutableStateOf(false) }
     var scrubSliderValue by remember(identityKey) { mutableFloatStateOf(0f) }
+    var playbackErrorMessage by remember(identityKey) { mutableStateOf<String?>(null) }
 
-    var videoViewRef by remember(identityKey) { mutableStateOf<VideoView?>(null) }
-    var mediaPlayerRef by remember(identityKey) { mutableStateOf<MediaPlayer?>(null) }
-
-    // Update progress timeline every 200ms while playing
-    LaunchedEffect(identityKey, isPlaying, isPrepared, isUserScrubbing) {
-        while (isPlaying && isPrepared) {
-            val vv = videoViewRef
-            if (vv != null && !isUserScrubbing) {
-                runCatching {
-                    if (vv.isPlaying) {
-                        currentPosMs = vv.currentPosition.coerceAtLeast(0)
-                        val total = durationMs.coerceAtLeast(1)
-                        scrubSliderValue = (currentPosMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                    }
-                }
+    val exoPlayer = remember(identityKey) {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4_000, 12_000, 500, 1_000)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(photo.uriString)))
+                playWhenReady = autoPlay
+                prepare()
             }
-            delay(200L)
-        }
     }
 
-    // Lifecycle observer: pause cleanly when app goes to background or screen stops
-    DisposableEffect(identityKey, lifecycleOwner) {
+    // Attach Player.Listener and release player cleanly on dispose
+    DisposableEffect(identityKey, exoPlayer, lifecycleOwner) {
         RoboPerformanceMonitor.onVideoPlayerActiveChanged(true)
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        isPrepared = true
+                        playbackErrorMessage = null
+                        val reported = exoPlayer.duration
+                        if (reported > 0L) {
+                            durationMs = reported.toInt().coerceAtLeast(1000)
+                        }
+                    }
+                    Player.STATE_ENDED -> {
+                        isPlaying = false
+                        currentPosMs = durationMs
+                        scrubSliderValue = 1f
+                    }
+                    else -> Unit
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasStartedRendering = true
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isPlaying = false
+                playbackErrorMessage = error.localizedMessage ?: "Unable to play this video clip"
+            }
+        }
+        exoPlayer.addListener(listener)
+
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     runCatching {
-                        if (videoViewRef?.isPlaying == true) {
-                            videoViewRef?.pause()
-                        }
+                        exoPlayer.pause()
                         isPlaying = false
                     }
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     runCatching {
-                        videoViewRef?.stopPlayback()
+                        exoPlayer.pause()
                     }
                     isPlaying = false
                 }
@@ -528,33 +569,55 @@ private fun VideoPlayerSurface(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+
         onDispose {
             RoboPerformanceMonitor.onVideoPlayerActiveChanged(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
             runCatching {
-                videoViewRef?.stopPlayback()
+                exoPlayer.removeListener(listener)
+                exoPlayer.release()
             }
-            mediaPlayerRef = null
-            videoViewRef = null
         }
     }
 
-    fun applyMuteState(mp: MediaPlayer?, muted: Boolean) {
+    // Update progress timeline every 200ms while playing
+    LaunchedEffect(identityKey, isPlaying, isPrepared, isUserScrubbing) {
+        while (isPlaying && isPrepared) {
+            if (!isUserScrubbing) {
+                runCatching {
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L).toInt()
+                    currentPosMs = pos
+                    val total = durationMs.coerceAtLeast(1)
+                    scrubSliderValue = (pos.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+            delay(200L)
+        }
+    }
+
+    fun applyMuteState(muted: Boolean) {
         runCatching {
-            val vol = if (muted) 0f else 1f
-            mp?.setVolume(vol, vol)
+            exoPlayer.volume = if (muted) 0f else 1f
         }
     }
 
     fun togglePlayPause() {
-        val vv = videoViewRef ?: return
         runCatching {
-            if (isPlaying) {
-                vv.pause()
+            if (playbackErrorMessage != null) {
+                playbackErrorMessage = null
+                exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(photo.uriString)))
+                exoPlayer.prepare()
+            }
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                exoPlayer.seekTo(0L)
+            }
+            if (isPlaying || exoPlayer.isPlaying) {
+                exoPlayer.pause()
                 isPlaying = false
             } else {
                 hasStartedRendering = true
-                vv.start()
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
                 isPlaying = true
             }
         }
@@ -562,23 +625,23 @@ private fun VideoPlayerSurface(
 
     fun seekToFraction(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
-        val seekTarget = (clamped * durationMs).toInt().coerceIn(0, durationMs)
+        val seekTarget = (clamped * durationMs).toLong().coerceIn(0L, durationMs.toLong())
         scrubSliderValue = clamped
-        currentPosMs = seekTarget
+        currentPosMs = seekTarget.toInt()
         runCatching {
             hasStartedRendering = true
-            videoViewRef?.seekTo(seekTarget)
+            exoPlayer.seekTo(seekTarget)
         }
     }
 
     fun restartVideo() {
-        val vv = videoViewRef ?: return
         runCatching {
-            vv.seekTo(0)
+            playbackErrorMessage = null
+            exoPlayer.seekTo(0L)
             currentPosMs = 0
             scrubSliderValue = 0f
             hasStartedRendering = true
-            vv.start()
+            exoPlayer.play()
             isPlaying = true
         }
     }
@@ -593,44 +656,21 @@ private fun VideoPlayerSurface(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            // Underlying Android VideoView
+            // Media3 PlayerView surface (custom Compose overlay provides controls)
             AndroidView(
                 factory = { ctx ->
-                    VideoView(ctx).apply {
-                        videoViewRef = this
-                        setVideoURI(Uri.parse(photo.uriString))
-                        setOnPreparedListener { mp ->
-                            mediaPlayerRef = mp
-                            isPrepared = true
-                            val reportedDuration = mp.duration
-                            if (reportedDuration > 0) {
-                                durationMs = reportedDuration
-                            }
-                            applyMuteState(mp, isMuted)
-                            mp.setOnInfoListener { _, what, _ ->
-                                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                                    hasStartedRendering = true
-                                }
-                                false
-                            }
-                            if (autoPlay) {
-                                hasStartedRendering = true
-                                start()
-                                isPlaying = true
-                            } else {
-                                seekTo(1)
-                            }
-                        }
-                        setOnCompletionListener {
-                            isPlaying = false
-                            currentPosMs = durationMs
-                            scrubSliderValue = 1f
-                        }
-                        setOnErrorListener { _, _, _ ->
-                            isPlaying = false
-                            true
-                        }
+                    PlayerView(ctx).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        keepScreenOn = false
+                        player = exoPlayer
                     }
+                },
+                update = { view ->
+                    if (view.player !== exoPlayer) {
+                        view.player = exoPlayer
+                    }
+                    view.keepScreenOn = isPlaying
                 },
                 modifier = Modifier
                     .fillMaxSize()
@@ -642,7 +682,7 @@ private fun VideoPlayerSurface(
                     }
             )
 
-            // Uncropped Poster thumbnail (`ContentScale.Fit`) shown before playback begins
+            // Uncropped Poster thumbnail (`ContentScale.Fit`) shown before first video frame renders
             if (!hasStartedRendering) {
                 PhotoThumbnailView(
                     photo = photo,
@@ -655,8 +695,45 @@ private fun VideoPlayerSurface(
                 )
             }
 
-            // Center Play / Pause floating button when paused
-            if (!isPlaying) {
+            if (playbackErrorMessage != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = CharcoalSurface.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, CardBorderSlate),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Playback issue",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = playbackErrorMessage ?: "Unable to play clip",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Button(
+                            onClick = { togglePlayPause() },
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Retry")
+                        }
+                    }
+                }
+            } else if (!isPlaying) {
+                // Center Play / Pause floating button when paused
                 Surface(
                     shape = CircleShape,
                     color = Color.Black.copy(alpha = 0.68f),
@@ -678,7 +755,7 @@ private fun VideoPlayerSurface(
                 }
             }
 
-            // Top-right quick controls (Mute/Unmute, Replay, Fullscreen)
+            // Top-right quick controls (Mute/Unmute, Replay, Fullscreen) with 48dp accessible touch targets
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -690,17 +767,23 @@ private fun VideoPlayerSurface(
                     shape = CircleShape,
                     color = Color.Black.copy(alpha = 0.68f),
                     border = BorderStroke(1.dp, CardBorderSlate),
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     IconButton(
                         onClick = {
                             isMuted = !isMuted
-                            applyMuteState(mediaPlayerRef, isMuted)
+                            applyMuteState(isMuted)
                         },
-                        modifier = Modifier.testTag("video_mute_toggle_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("video_mute_toggle_button")
                     ) {
                         Icon(
-                            imageVector = if (isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                            imageVector = if (isMuted) {
+                                Icons.AutoMirrored.Filled.VolumeOff
+                            } else {
+                                Icons.AutoMirrored.Filled.VolumeUp
+                            },
                             contentDescription = if (isMuted) "Unmute video" else "Mute video",
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
@@ -712,11 +795,13 @@ private fun VideoPlayerSurface(
                     shape = CircleShape,
                     color = Color.Black.copy(alpha = 0.68f),
                     border = BorderStroke(1.dp, CardBorderSlate),
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     IconButton(
                         onClick = { restartVideo() },
-                        modifier = Modifier.testTag("video_replay_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("video_replay_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Replay,
@@ -731,11 +816,13 @@ private fun VideoPlayerSurface(
                     shape = CircleShape,
                     color = Color.Black.copy(alpha = 0.68f),
                     border = BorderStroke(1.dp, CardBorderSlate),
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     IconButton(
                         onClick = onToggleFullscreen,
-                        modifier = Modifier.testTag("video_fullscreen_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("video_fullscreen_button")
                     ) {
                         Icon(
                             imageVector = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
@@ -770,7 +857,7 @@ private fun VideoPlayerSurface(
                     IconButton(
                         onClick = { togglePlayPause() },
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
                             .testTag("video_play_pause_bar_button")
                     ) {
                         Icon(

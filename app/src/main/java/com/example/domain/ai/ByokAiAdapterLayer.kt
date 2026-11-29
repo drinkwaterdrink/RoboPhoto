@@ -47,6 +47,70 @@ enum class PrivacyMode(val title: String, val subtitle: String, val shortLabel: 
     )
 }
 
+enum class AiImageQualityPreset(
+    val id: String,
+    val title: String,
+    val badge: String?,
+    val maxDimensionPx: Int,
+    val jpegQuality: Int,
+    val specLabel: String,
+    val description: String
+) {
+    EFFICIENT(
+        id = "EFFICIENT",
+        title = "Efficient",
+        badge = null,
+        maxDimensionPx = 512,
+        jpegQuality = 75,
+        specLabel = "512 px • 75%",
+        description = "Fastest • least detail"
+    ),
+    BALANCED(
+        id = "BALANCED",
+        title = "Balanced",
+        badge = "★ RECOMMENDED",
+        maxDimensionPx = 768,
+        jpegQuality = 85,
+        specLabel = "768 px • 85%",
+        description = "Good detail with modest upload size"
+    ),
+    MAXIMUM_DETAIL(
+        id = "MAXIMUM_DETAIL",
+        title = "Maximum Detail",
+        badge = null,
+        maxDimensionPx = 1024,
+        jpegQuality = 92,
+        specLabel = "1024 px • 92%",
+        description = "Best for tiny text and fine visual details"
+    );
+
+    companion object {
+        fun matchingPreset(maxDimensionPx: Int, jpegQuality: Int): AiImageQualityPreset? =
+            entries.firstOrNull { it.maxDimensionPx == maxDimensionPx && it.jpegQuality == jpegQuality }
+
+        fun estimateTypicalCompressedBytesPerImage(maxDimensionPx: Int, jpegQuality: Int): Long {
+            val clampedDim = maxDimensionPx.coerceIn(128, 1024)
+            val clampedQual = jpegQuality.coerceIn(40, 95)
+            val baseAt75 = when {
+                clampedDim <= 512 -> 58_000L
+                clampedDim <= 768 -> 115_000L
+                else -> 195_000L
+            }
+            return (baseAt75 * clampedQual) / 75L
+        }
+
+        /**
+         * Returns a non-binding approximate payload estimate consistent with [estimateTypicalCompressedBytesPerImage].
+         */
+        fun estimatePreviewPayloadRangeLabel(maxDimensionPx: Int, jpegQuality: Int): String {
+            val approxKb = (estimateTypicalCompressedBytesPerImage(maxDimensionPx, jpegQuality) / 1024L).toInt()
+            val lowKb = (((approxKb * 0.80f).toInt() + 2) / 5 * 5).coerceAtLeast(25)
+            val highKb = (((approxKb * 1.25f).toInt() + 2) / 5 * 5).coerceAtLeast(lowKb + 15)
+            return "Approx. ~$lowKb–$highKb KB preview per typical image"
+        }
+    }
+}
+
 enum class AiProviderType(
     val id: String,
     val displayName: String,
@@ -173,46 +237,6 @@ data class ByokConnectionProfile(
                 endpointUrl = "https://api.openai.com/v1/chat/completions",
                 modelId = "gpt-4o-mini",
                 apiKey = ""
-            ),
-            ByokConnectionProfile(
-                id = "profile_nanogpt",
-                profileName = "NanoGPT",
-                providerType = AiProviderType.NANOGPT,
-                endpointUrl = "https://nano-gpt.com/api/v1/chat/completions",
-                modelId = "google/gemini-2.0-flash-001",
-                apiKey = ""
-            ),
-            ByokConnectionProfile(
-                id = "profile_gemini_direct",
-                profileName = "Google Gemini",
-                providerType = AiProviderType.GEMINI,
-                endpointUrl = "https://generativelanguage.googleapis.com/v1beta/models/",
-                modelId = "gemini-3.5-flash",
-                apiKey = ""
-            ),
-            ByokConnectionProfile(
-                id = "profile_openrouter",
-                profileName = "OpenRouter",
-                providerType = AiProviderType.OPENROUTER,
-                endpointUrl = "https://openrouter.ai/api/v1/chat/completions",
-                modelId = "google/gemini-2.0-flash-001",
-                apiKey = ""
-            ),
-            ByokConnectionProfile(
-                id = "profile_openai_official",
-                profileName = "OpenAI",
-                providerType = AiProviderType.OPENAI,
-                endpointUrl = "https://api.openai.com/v1/chat/completions",
-                modelId = "gpt-4o-mini",
-                apiKey = ""
-            ),
-            ByokConnectionProfile(
-                id = "profile_claude_direct",
-                profileName = "Anthropic Claude",
-                providerType = AiProviderType.CLAUDE,
-                endpointUrl = "https://api.anthropic.com/v1/messages",
-                modelId = "claude-3-5-sonnet-latest",
-                apiKey = ""
             )
         )
     }
@@ -232,11 +256,13 @@ data class AiAdapterConfig(
     val customEndpointUrl: String = "https://api.openai.com/v1/chat/completions",
     val customApiKey: String = "",
     val privacyMode: PrivacyMode = PrivacyMode.HYBRID_SMART_TIER,
-    val maxImageDimensionPx: Int = 512,
-    val jpegQuality: Int = 75,
+    val maxImageDimensionPx: Int = AiImageQualityPreset.BALANCED.maxDimensionPx,
+    val jpegQuality: Int = AiImageQualityPreset.BALANCED.jpegQuality,
     val skipPrivacyPreviewDialog: Boolean = false,
     val selectedEmbeddingModel: String = "jina-clip-v1",
-    val dualIndexEnabled: Boolean = true
+    val dualIndexEnabled: Boolean = true,
+    val embeddingEndpointUrl: String = NanoGptMultimodalEmbeddingBackend.DEFAULT_EMBEDDING_MODELS_URL,
+    val embeddingApiKey: String = ""
 ) {
     val activeProfile: ByokConnectionProfile?
         get() = profiles.find { it.id == activeProfileId } ?: profiles.firstOrNull()
@@ -380,7 +406,17 @@ data class MultimodalInspectionResult(
     val junkReason: String,
     val sentimentalProtected: Boolean,
     val providerUsed: String,
-    val auditLog: AiAuditLogEntity
+    val auditLog: AiAuditLogEntity,
+    val matchesFocusQuery: Boolean? = null,
+    val focusMatchReason: String = ""
+)
+
+data class CloudVisionReadiness(
+    val isReady: Boolean,
+    val isLocalOnlyMode: Boolean,
+    val hasApiKey: Boolean,
+    val supportsVision: Boolean,
+    val statusReason: String
 )
 
 class ByokAiAdapterLayer(
@@ -418,21 +454,7 @@ class ByokAiAdapterLayer(
         } else {
             emptyList()
         }.let { existing ->
-            if (existing.isEmpty()) {
-                ByokConnectionProfile.defaultStarterProfiles()
-            } else if (existing.none { it.providerType == AiProviderType.NANOGPT || it.id == "profile_nanogpt" }) {
-                // Ensure NanoGPT profile is available in existing installations
-                existing + ByokConnectionProfile(
-                    id = "profile_nanogpt",
-                    profileName = "NanoGPT",
-                    providerType = AiProviderType.NANOGPT,
-                    endpointUrl = "https://nano-gpt.com/api/v1/chat/completions",
-                    modelId = "google/gemini-2.0-flash-001",
-                    apiKey = ""
-                )
-            } else {
-                existing
-            }
+            existing.ifEmpty { ByokConnectionProfile.defaultStarterProfiles() }
         }
 
         val rawActiveProfileId = encryptedCache.peekWithoutStats("byok_active_profile_id")
@@ -458,12 +480,18 @@ class ByokAiAdapterLayer(
 
         val privacyName = encryptedCache.peekWithoutStats("byok_privacy") ?: PrivacyMode.HYBRID_SMART_TIER.name
         val privacy = runCatching { PrivacyMode.valueOf(privacyName) }.getOrDefault(PrivacyMode.HYBRID_SMART_TIER)
-        val maxDim = encryptedCache.peekWithoutStats("byok_max_dim")?.toIntOrNull() ?: 512
-        val jpegQual = encryptedCache.peekWithoutStats("byok_jpeg_quality")?.toIntOrNull() ?: 75
+        val maxDim = encryptedCache.peekWithoutStats("byok_max_dim")?.toIntOrNull()
+            ?: AiImageQualityPreset.BALANCED.maxDimensionPx
+        val jpegQual = encryptedCache.peekWithoutStats("byok_jpeg_quality")?.toIntOrNull()
+            ?: AiImageQualityPreset.BALANCED.jpegQuality
         val skipPreview = encryptedCache.peekWithoutStats("byok_skip_privacy_preview") == "true"
         val selectedEmbedding = encryptedCache.peekWithoutStats("byok_embedding_model")
             ?.takeIf { it.isNotBlank() } ?: "jina-clip-v1"
         val dualIndex = encryptedCache.peekWithoutStats("byok_dual_index_enabled")?.let { it != "false" } ?: true
+        val embeddingEndpoint = encryptedCache.peekWithoutStats("byok_embedding_endpoint")
+            ?.takeIf { it.isNotBlank() }
+            ?: NanoGptMultimodalEmbeddingBackend.DEFAULT_EMBEDDING_MODELS_URL
+        val embeddingApiKey = encryptedCache.peekWithoutStats("byok_embedding_api_key").orEmpty()
 
         return AiAdapterConfig(
             activeProfileId = matchedProfile.id,
@@ -478,7 +506,9 @@ class ByokAiAdapterLayer(
             jpegQuality = jpegQual,
             skipPrivacyPreviewDialog = skipPreview,
             selectedEmbeddingModel = selectedEmbedding,
-            dualIndexEnabled = dualIndex
+            dualIndexEnabled = dualIndex,
+            embeddingEndpointUrl = embeddingEndpoint,
+            embeddingApiKey = embeddingApiKey
         )
     }
 
@@ -501,9 +531,33 @@ class ByokAiAdapterLayer(
                 "byok_jpeg_quality" to config.jpegQuality.toString(),
                 "byok_skip_privacy_preview" to config.skipPrivacyPreviewDialog.toString(),
                 "byok_embedding_model" to config.selectedEmbeddingModel.trim().ifEmpty { "jina-clip-v1" },
-                "byok_dual_index_enabled" to config.dualIndexEnabled.toString()
+                "byok_dual_index_enabled" to config.dualIndexEnabled.toString(),
+                "byok_embedding_endpoint" to config.embeddingEndpointUrl.trim()
+                    .ifEmpty { NanoGptMultimodalEmbeddingBackend.DEFAULT_EMBEDDING_MODELS_URL },
+                "byok_embedding_api_key" to config.embeddingApiKey.trim()
             )
         )
+    }
+
+    /**
+     * Resolves the API key specifically for NanoGPT embeddings so a non-NanoGPT chat profile
+     * key (e.g., OpenRouter) is never mistakenly sent as NanoGPT credentials.
+     */
+    fun resolveNanoGptEmbeddingApiKey(explicitEmbeddingKey: String = ""): String {
+        val direct = explicitEmbeddingKey.trim()
+        if (direct.isNotEmpty()) return direct
+
+        val cfg = loadConfig()
+        if (cfg.embeddingApiKey.isNotBlank()) return cfg.embeddingApiKey.trim()
+        if (cfg.isNanoGptActive && cfg.customApiKey.isNotBlank()) return cfg.customApiKey.trim()
+
+        val savedNanoGptKey = cfg.profiles
+            .firstOrNull { it.isNanoGptProfile && it.apiKey.isNotBlank() }
+            ?.apiKey
+            ?.trim()
+        if (!savedNanoGptKey.isNullOrEmpty()) return savedNanoGptKey
+
+        return resolveEffectiveApiKey(AiProviderType.NANOGPT, "")
     }
 
     /**
@@ -514,7 +568,7 @@ class ByokAiAdapterLayer(
         apiKeyOverride: String = "",
         forceRefresh: Boolean = false
     ): EmbeddingModelCatalogResult {
-        val effectiveKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, apiKeyOverride)
+        val effectiveKey = resolveNanoGptEmbeddingApiKey(apiKeyOverride)
         return nanoGptEmbeddingBackend.fetchEmbeddingModelsCatalog(
             rawEndpoint = rawEndpoint,
             apiKey = effectiveKey,
@@ -533,8 +587,28 @@ class ByokAiAdapterLayer(
         rawEndpoint: String = "",
         apiKeyOverride: String = ""
     ): EmbeddingTestProbeResult {
-        val effectiveKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, apiKeyOverride)
+        val effectiveKey = resolveNanoGptEmbeddingApiKey(apiKeyOverride)
         return nanoGptEmbeddingBackend.testEmbeddingModel(
+            model = model,
+            modelIdOverride = modelIdOverride,
+            apiKey = effectiveKey,
+            rawEndpoint = rawEndpoint
+        )
+    }
+
+    /**
+     * Runs `[Test Connection]` for NanoGPT embeddings: verifies live `/api/v1/embedding-models`
+     * catalog reachability and probes `POST /api/v1/embeddings` for the selected embedding model.
+     * Never uploads user media.
+     */
+    suspend fun testNanoGptEmbeddingConnection(
+        model: DiscoveredEmbeddingModel?,
+        modelIdOverride: String,
+        rawEndpoint: String = "",
+        apiKeyOverride: String = ""
+    ): EmbeddingConnectionTestOutcome {
+        val effectiveKey = resolveNanoGptEmbeddingApiKey(apiKeyOverride)
+        return nanoGptEmbeddingBackend.testEmbeddingConnection(
             model = model,
             modelIdOverride = modelIdOverride,
             apiKey = effectiveKey,
@@ -571,7 +645,7 @@ class ByokAiAdapterLayer(
             }
         }
 
-        val apiKey = resolveEffectiveApiKey(AiProviderType.NANOGPT, config.customApiKey)
+        val apiKey = resolveNanoGptEmbeddingApiKey(config.embeddingApiKey)
         val canCallEmbeddingApi = config.dualIndexEnabled &&
             config.privacyMode != PrivacyMode.LOCAL_ONLY &&
             apiKey.isNotBlank()
@@ -581,7 +655,7 @@ class ByokAiAdapterLayer(
                 modelId = embeddingModelId,
                 inputText = normalizedText,
                 apiKey = apiKey,
-                rawEndpoint = config.customEndpointUrl
+                rawEndpoint = config.embeddingEndpointUrl
             )
             if (vec != null && vec.isNotEmpty()) {
                 encryptedCache.put(
@@ -650,6 +724,61 @@ class ByokAiAdapterLayer(
 
     fun hasConfiguredSecretKey(provider: AiProviderType): Boolean {
         return resolveEffectiveApiKey(provider).isNotEmpty()
+    }
+
+    fun evaluateCloudVisionReadiness(
+        config: AiAdapterConfig = loadConfig(),
+        knownCatalogModels: List<DiscoveredAiModel> = emptyList()
+    ): CloudVisionReadiness {
+        val isLocalOnly = config.privacyMode == PrivacyMode.LOCAL_ONLY
+        val apiKey = resolveEffectiveApiKey(config.activeProvider, config.customApiKey)
+        val hasKey = apiKey.isNotBlank()
+        val effectiveModel = config.selectedModel.trim().ifEmpty { config.activeProvider.defaultModel }
+        val validation = validateModelForPhotoInspection(
+            modelId = effectiveModel,
+            catalogModels = knownCatalogModels,
+            provider = config.activeProvider
+        )
+        val ready = !isLocalOnly && hasKey && validation.supportsVision
+        val reason = when {
+            isLocalOnly -> "Local-Only Privacy mode is active. Switch to Hybrid or Cloud in AI Settings to visually identify objects."
+            !hasKey -> "No Vision AI API key configured for ${config.activeProfileName.ifBlank { config.activeProvider.displayName }}. Add a key in AI Settings."
+            !validation.supportsVision -> validation.warningMessage
+                ?: "Selected model ($effectiveModel) does not support image input. Pick a Vision model in AI Settings."
+            else -> "Ready (${config.activeProfileName.ifBlank { config.activeProvider.displayName }} • $effectiveModel)"
+        }
+        return CloudVisionReadiness(
+            isReady = ready,
+            isLocalOnlyMode = isLocalOnly,
+            hasApiKey = hasKey,
+            supportsVision = validation.supportsVision,
+            statusReason = reason
+        )
+    }
+
+    private fun normalizedFocusKeyHash(focusQuery: String): String {
+        val normalized = focusQuery.trim().lowercase(Locale.US)
+            .replace(Regex("\\s+"), " ")
+        return normalized.hashCode().toString()
+    }
+
+    fun focusCacheKeyFor(
+        photo: PhotoEntity,
+        focusQuery: String,
+        config: AiAdapterConfig = loadConfig()
+    ): String {
+        val effectiveModel = config.selectedModel.trim().ifEmpty { config.activeProvider.defaultModel }
+        return "ai_focus_v1_${photo.dHash}_${photo.pHash}_${config.activeProfileId}_${effectiveModel}_${normalizedFocusKeyHash(focusQuery)}"
+    }
+
+    fun isPhotoFocusChecked(
+        photo: PhotoEntity,
+        focusQuery: String,
+        config: AiAdapterConfig = loadConfig()
+    ): Boolean {
+        val cleanFocus = focusQuery.trim()
+        if (cleanFocus.isEmpty()) return true
+        return encryptedCache.peekWithoutStats(focusCacheKeyFor(photo, cleanFocus, config)) != null
     }
 
     /**
@@ -1501,12 +1630,10 @@ class ByokAiAdapterLayer(
         }
 
         val networkUploadCount = (batch.size - cachedCount).coerceAtLeast(0)
-        // Estimate compressed JPEG size based on maxImageDimensionPx and jpegQuality
-        val avgCompressedBytesPerItem = when {
-            config.maxImageDimensionPx <= 512 -> 58_000L
-            config.maxImageDimensionPx <= 768 -> 115_000L
-            else -> 195_000L
-        } * config.jpegQuality / 75L
+        val avgCompressedBytesPerItem = AiImageQualityPreset.estimateTypicalCompressedBytesPerImage(
+            maxDimensionPx = config.maxImageDimensionPx,
+            jpegQuality = config.jpegQuality
+        )
 
         val totalEstimatedPayloadBytes = networkUploadCount * avgCompressedBytesPerItem
         val tokensPerItem = (260 + (avgCompressedBytesPerItem / 320).toInt()).coerceIn(280, 1400)
@@ -1612,17 +1739,24 @@ class ByokAiAdapterLayer(
     suspend fun inspectPhotoWithPolicies(
         photo: PhotoEntity,
         requestType: String = "PHOTO_INSPECTION",
-        knownCatalogModels: List<DiscoveredAiModel> = emptyList()
+        knownCatalogModels: List<DiscoveredAiModel> = emptyList(),
+        focusQuery: String = ""
     ): MultimodalInspectionResult = withContext(Dispatchers.IO) {
         val config = loadConfig()
         val effectiveModel = config.selectedModel.trim().ifEmpty { config.activeProvider.defaultModel }
-        val cacheKey = "ai_v2_${photo.dHash}_${photo.pHash}_${config.activeProfileId}_${effectiveModel}"
+        val cleanFocus = focusQuery.trim()
+        val genericCacheKey = "ai_v2_${photo.dHash}_${photo.pHash}_${config.activeProfileId}_${effectiveModel}"
+        val focusCacheKey = if (cleanFocus.isNotEmpty()) focusCacheKeyFor(photo, cleanFocus, config) else null
+
+        val apiKey = resolveEffectiveApiKey(config.activeProvider, config.customApiKey)
+        val shouldUseCloud = config.privacyMode != PrivacyMode.LOCAL_ONLY && apiKey.isNotEmpty()
 
         // 1. Check Encrypted Cache by Perceptual Hashes (dHash + pHash) -> 0 new provider tokens!
-        val cachedPayload = encryptedCache.get(cacheKey)
-        if (cachedPayload != null) {
+        //    When a focusQuery is active, prefer focusCacheKey first; skip stale local-only generic entries when Cloud AI is enabled.
+        val cachedFocusPayload = if (focusCacheKey != null) encryptedCache.get(focusCacheKey) else null
+        if (cachedFocusPayload != null) {
             runCatching {
-                val obj = JSONObject(cachedPayload)
+                val obj = JSONObject(cachedFocusPayload)
                 return@withContext parseJsonToInspectionResult(
                     obj = obj,
                     photo = photo,
@@ -1632,27 +1766,53 @@ class ByokAiAdapterLayer(
                     requestType = requestType,
                     downscaledDim = "${config.maxImageDimensionPx}px",
                     payloadBytes = 0,
-                    tokenUsage = ParsedTokenUsage(
-                        promptTokens = 0,
-                        completionTokens = 0,
-                        totalTokens = 0,
-                        source = TokenUsageSource.LOCAL_CACHE_ZERO
-                    ),
+                    tokenUsage = ParsedTokenUsage(0, 0, 0, TokenUsageSource.LOCAL_CACHE_ZERO),
                     fromCache = true,
                     requestSucceeded = true,
                     latencyMs = 0L,
-                    endpointUsed = "local://encrypted-cache"
+                    endpointUsed = "local://encrypted-cache",
+                    focusQuery = cleanFocus
                 )
             }
         }
 
-        // 2. Check Privacy Mode and API Key availability -> 0 network tokens when Local-Only!
-        val apiKey = resolveEffectiveApiKey(config.activeProvider, config.customApiKey)
-        val shouldUseCloud = config.privacyMode != PrivacyMode.LOCAL_ONLY && apiKey.isNotEmpty()
+        if (cleanFocus.isEmpty()) {
+            val cachedPayload = encryptedCache.get(genericCacheKey)
+            if (cachedPayload != null) {
+                runCatching {
+                    val obj = JSONObject(cachedPayload)
+                    val desc = obj.optString("aiDescription", "")
+                    val isPoisonedLocalEntry = shouldUseCloud && desc.startsWith("Analyzed on device", ignoreCase = true)
+                    if (!isPoisonedLocalEntry) {
+                        return@withContext parseJsonToInspectionResult(
+                            obj = obj,
+                            photo = photo,
+                            providerUsed = "${config.activeProfileName} (Encrypted Cache)",
+                            providerType = config.activeProvider.id,
+                            modelUsed = effectiveModel,
+                            requestType = requestType,
+                            downscaledDim = "${config.maxImageDimensionPx}px",
+                            payloadBytes = 0,
+                            tokenUsage = ParsedTokenUsage(
+                                promptTokens = 0,
+                                completionTokens = 0,
+                                totalTokens = 0,
+                                source = TokenUsageSource.LOCAL_CACHE_ZERO
+                            ),
+                            fromCache = true,
+                            requestSucceeded = true,
+                            latencyMs = 0L,
+                            endpointUsed = "local://encrypted-cache",
+                            focusQuery = cleanFocus
+                        )
+                    }
+                }
+            }
+        }
 
+        // 2. Check Privacy Mode and API Key availability -> 0 network tokens when Local-Only!
         if (!shouldUseCloud) {
             val localJson = buildLocalForensicInspectionJson(photo)
-            encryptedCache.put(cacheKey, localJson.toString())
             val reasonTag = if (config.privacyMode == PrivacyMode.LOCAL_ONLY) {
                 "Local-Only Privacy"
             } else {
@@ -1674,9 +1834,10 @@ class ByokAiAdapterLayer(
                     source = TokenUsageSource.LOCAL_CACHE_ZERO
                 ),
                 fromCache = false,
-                requestSucceeded = true,
+                requestSucceeded = false,
                 latencyMs = 1L,
-                endpointUsed = "local://on-device"
+                endpointUsed = "local://on-device",
+                focusQuery = cleanFocus
             )
         }
 
@@ -1703,7 +1864,8 @@ class ByokAiAdapterLayer(
                 requestSucceeded = false,
                 latencyMs = 0L,
                 endpointUsed = "",
-                failureNote = warning
+                failureNote = warning,
+                focusQuery = cleanFocus
             )
         }
 
@@ -1713,6 +1875,26 @@ class ByokAiAdapterLayer(
             maxDimension = config.maxImageDimensionPx,
             jpegQuality = config.jpegQuality
         )
+        if (base64Jpeg.isEmpty()) {
+            return@withContext parseJsonToInspectionResult(
+                obj = buildLocalForensicInspectionJson(photo),
+                photo = photo,
+                providerUsed = "${config.activeProfileName} (Unreadable Media)",
+                providerType = config.activeProvider.id,
+                modelUsed = effectiveModel,
+                requestType = requestType,
+                downscaledDim = "0px (Unreadable)",
+                payloadBytes = 0,
+                tokenUsage = ParsedTokenUsage(0, 0, 0, TokenUsageSource.LOCAL_CACHE_ZERO),
+                fromCache = false,
+                requestSucceeded = false,
+                latencyMs = 0L,
+                endpointUsed = "",
+                failureNote = "Could not decode compressed preview from media URI.",
+                focusQuery = cleanFocus
+            )
+        }
+
         val fallbackEstimatedTokens = (260 + (byteLength / 320)).coerceIn(280, 1400)
         val requestStartMs = System.currentTimeMillis()
 
@@ -1724,7 +1906,8 @@ class ByokAiAdapterLayer(
                     model = effectiveModel,
                     endpointBase = config.customEndpointUrl,
                     apiKey = apiKey,
-                    fallbackEstimatedTokens = fallbackEstimatedTokens
+                    fallbackEstimatedTokens = fallbackEstimatedTokens,
+                    focusQuery = cleanFocus
                 )
                 AiProviderType.NANOGPT,
                 AiProviderType.OPENAI,
@@ -1735,7 +1918,8 @@ class ByokAiAdapterLayer(
                     model = effectiveModel,
                     endpoint = normalizeOpenAiEndpoint(config.customEndpointUrl),
                     apiKey = apiKey,
-                    fallbackEstimatedTokens = fallbackEstimatedTokens
+                    fallbackEstimatedTokens = fallbackEstimatedTokens,
+                    focusQuery = cleanFocus
                 )
                 AiProviderType.CLAUDE -> callClaudeRestApi(
                     base64Jpeg = base64Jpeg,
@@ -1743,7 +1927,8 @@ class ByokAiAdapterLayer(
                     model = effectiveModel,
                     endpoint = config.customEndpointUrl.trim().ifEmpty { AiProviderType.CLAUDE.defaultEndpoint },
                     apiKey = apiKey,
-                    fallbackEstimatedTokens = fallbackEstimatedTokens
+                    fallbackEstimatedTokens = fallbackEstimatedTokens,
+                    focusQuery = cleanFocus
                 )
             }
         } catch (e: Exception) {
@@ -1759,7 +1944,11 @@ class ByokAiAdapterLayer(
         }
 
         if (callOutcome.succeeded) {
-            encryptedCache.put(cacheKey, callOutcome.parsedJson.toString())
+            if (focusCacheKey != null) {
+                encryptedCache.put(focusCacheKey, callOutcome.parsedJson.toString())
+            } else {
+                encryptedCache.put(genericCacheKey, callOutcome.parsedJson.toString())
+            }
         }
 
         parseJsonToInspectionResult(
@@ -1780,7 +1969,8 @@ class ByokAiAdapterLayer(
             requestSucceeded = callOutcome.succeeded,
             latencyMs = callOutcome.latencyMs,
             endpointUsed = callOutcome.endpointUsed,
-            failureNote = callOutcome.failureReason
+            failureNote = callOutcome.failureReason,
+            focusQuery = cleanFocus
         )
     }
 
@@ -1797,7 +1987,8 @@ class ByokAiAdapterLayer(
         model: String,
         endpointBase: String,
         apiKey: String,
-        fallbackEstimatedTokens: Int
+        fallbackEstimatedTokens: Int,
+        focusQuery: String = ""
     ): ProviderCallOutcome {
         val startMs = System.currentTimeMillis()
         val safeModel = if (model.contains("1.5") || model.contains("2.0")) {
@@ -1814,7 +2005,7 @@ class ByokAiAdapterLayer(
         }
         val url = "$auditEndpoint?key=$apiKey"
 
-        val prompt = buildMultimodalForensicPrompt(photo)
+        val prompt = buildMultimodalForensicPrompt(photo, focusQuery)
         val bodyJson = JSONObject().apply {
             put(
                 "contents",
@@ -1899,11 +2090,12 @@ class ByokAiAdapterLayer(
         model: String,
         endpoint: String,
         apiKey: String,
-        fallbackEstimatedTokens: Int
+        fallbackEstimatedTokens: Int,
+        focusQuery: String = ""
     ): ProviderCallOutcome {
         val startMs = System.currentTimeMillis()
         val auditEndpoint = sanitizeEndpointForAudit(endpoint)
-        val prompt = buildMultimodalForensicPrompt(photo)
+        val prompt = buildMultimodalForensicPrompt(photo, focusQuery)
         val contentArray = JSONArray().apply {
             put(JSONObject().put("type", "text").put("text", prompt))
             if (base64Jpeg.isNotEmpty()) {
@@ -2017,11 +2209,12 @@ class ByokAiAdapterLayer(
         model: String,
         endpoint: String,
         apiKey: String,
-        fallbackEstimatedTokens: Int
+        fallbackEstimatedTokens: Int,
+        focusQuery: String = ""
     ): ProviderCallOutcome {
         val startMs = System.currentTimeMillis()
         val auditEndpoint = sanitizeEndpointForAudit(endpoint)
-        val prompt = buildMultimodalForensicPrompt(photo)
+        val prompt = buildMultimodalForensicPrompt(photo, focusQuery)
         val contentArr = JSONArray().apply {
             if (base64Jpeg.isNotEmpty()) {
                 put(
@@ -2117,22 +2310,40 @@ class ByokAiAdapterLayer(
      * Builds the multimodal forensic prompt using the single canonical enum lists from
      * [PhotoCategory.canonicalPromptValues] and [ScreenshotSubType.canonicalPromptValues].
      */
-    fun buildMultimodalForensicPrompt(photo: PhotoEntity): String {
+    fun buildMultimodalForensicPrompt(
+        photo: PhotoEntity,
+        focusQuery: String = ""
+    ): String {
         val mediaTypeHint = if (photo.isVideo) "video frame (duration ${photo.formattedDuration})" else "photo"
         val validCategories = PhotoCategory.canonicalPromptValues()
         val validScreenshotSubTypes = ScreenshotSubType.canonicalPromptValues()
+        val cleanFocus = focusQuery.trim()
+        val focusSection = if (cleanFocus.isNotEmpty()) {
+            """
+
+            Target Identification Focus: "$cleanFocus"
+            Carefully check whether this $mediaTypeHint depicts, contains, or clearly relates to "$cleanFocus" (including close-ups, parts, fixtures, or synonyms).
+            Also include in the JSON:
+            - matchesFocusQuery: boolean (true ONLY if "$cleanFocus" is genuinely visible/depicted, false otherwise)
+            - focusMatchReason: concise 1-sentence reason explaining what is visible
+            If matchesFocusQuery is true, include concrete terms from "$cleanFocus" in both aiDescription and semanticTags.
+            """.trimIndent()
+        } else {
+            ""
+        }
         return """
             Analyze this $mediaTypeHint for an intelligent photo & video library cleaner.
             Existing telemetry: title=${photo.title}, mediaType=${photo.mediaType}, sharpness=${photo.sharpnessScore}/100, exposure=${photo.exposureScore}/100.
+            Be concrete and specific about visible objects, tools, hardware/fixtures, pets, plants, documents, and scenes so keyword search works accurately.
             Return ONLY a JSON object with keys:
             - category: one of [$validCategories]
             - screenshotSubType: one of [$validScreenshotSubTypes]
             - ocrText: extracted visible text
-            - aiDescription: concise 1-sentence description of the media
-            - semanticTags: comma-separated lowercase search tags
+            - aiDescription: concise 1-sentence description naming concrete visible objects and setting
+            - semanticTags: comma-separated lowercase search tags naming specific visible objects, materials, and context
             - junkConfidence: float between 0.0 and 1.0 indicating confidence it is safe to delete
             - junkReason: brief user-friendly explanation of why it should be kept or cleaned
-            - sentimentalProtected: boolean true if it contains important records, pets, or best-shot memories
+            - sentimentalProtected: boolean true if it contains important records, pets, or best-shot memories$focusSection
         """.trimIndent()
     }
 
@@ -2168,7 +2379,8 @@ class ByokAiAdapterLayer(
         providerType: String = "CUSTOM_OPENAI",
         requestType: String = "PHOTO_INSPECTION",
         latencyMs: Long = 0L,
-        endpointUsed: String = ""
+        endpointUsed: String = "",
+        focusQuery: String = ""
     ): MultimodalInspectionResult {
         val rawCategory = if (obj.has("category")) obj.optString("category") else photo.category
         val (resolvedCategory, categoryNote) = PhotoCategory.parseFromAi(rawCategory)
@@ -2181,17 +2393,44 @@ class ByokAiAdapterLayer(
         val rawSubType = if (obj.has("screenshotSubType")) obj.optString("screenshotSubType") else photo.screenshotSubType
         val (resolvedSubType, subTypeNote) = ScreenshotSubType.parseFromAi(rawSubType)
 
-        val ocr = obj.optString("ocrText", photo.ocrText)
-        val desc = obj.optString("aiDescription", photo.aiDescription)
-        val tags = obj.optString("semanticTags", photo.semanticTags)
+        val aiOcr = obj.optString("ocrText", "").trim()
+        val ocr = if (aiOcr.isNotBlank()) aiOcr else photo.ocrText
+        val rawDesc = obj.optString("aiDescription", "").trim()
+        val desc = if (rawDesc.isNotBlank()) rawDesc else photo.aiDescription
+        val rawTags = obj.optString("semanticTags", "").trim()
+        val matchesFocus = if (focusQuery.isNotBlank() && obj.has("matchesFocusQuery")) {
+            obj.optBoolean("matchesFocusQuery", false)
+        } else {
+            null
+        }
+        val focusReason = obj.optString("focusMatchReason", "").trim()
+
+        val mergedTags = buildList {
+            photo.semanticTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+            rawTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+            if (matchesFocus == true && focusQuery.isNotBlank() && requestSucceeded) {
+                val parsedFocusRule = com.example.domain.rules.NaturalLanguageRuleEngine.parseNaturalLanguageToRule(focusQuery)
+                parsedFocusRule.requiredKeywordsCsv.split(",")
+                    .map { it.trim().lowercase(Locale.US) }
+                    .filter { it.isNotEmpty() }
+                    .forEach { add(it) }
+            }
+        }.distinctBy { it.lowercase(Locale.US) }.joinToString(", ")
+
         val conf = obj.optDouble("junkConfidence", photo.junkConfidence.toDouble()).toFloat().coerceIn(0f, 1f)
-        val reason = obj.optString("junkReason", photo.junkReason)
-        val protected = obj.optBoolean("sentimentalProtected", photo.sentimentalProtected)
+        val reason = obj.optString("junkReason", "").ifBlank { photo.junkReason }
+        val protected = photo.sentimentalProtected || obj.optBoolean("sentimentalProtected", false)
 
         val schemaNotes = listOfNotNull(failureNote, categoryNote, subTypeNote)
             .joinToString(" • ")
         val summaryText = buildString {
-            append("${(conf * 100).toInt()}% Junk Confidence • $reason")
+            if (matchesFocus != null && focusQuery.isNotBlank()) {
+                val matchPrefix = if (matchesFocus) "Focus match ('$focusQuery')" else "No match ('$focusQuery')"
+                append(matchPrefix)
+                if (focusReason.isNotBlank()) append(" • $focusReason") else append(" • $reason")
+            } else {
+                append("${(conf * 100).toInt()}% Junk Confidence • $reason")
+            }
             if (schemaNotes.isNotBlank()) {
                 append(" [")
                 append(schemaNotes)
@@ -2225,12 +2464,14 @@ class ByokAiAdapterLayer(
             screenshotSubType = resolvedSubType,
             ocrText = ocr,
             aiDescription = desc,
-            semanticTags = tags,
+            semanticTags = mergedTags,
             junkConfidence = conf,
             junkReason = reason,
             sentimentalProtected = protected,
             providerUsed = providerUsed,
-            auditLog = log
+            auditLog = log,
+            matchesFocusQuery = matchesFocus,
+            focusMatchReason = focusReason
         )
     }
 
@@ -2270,7 +2511,7 @@ class ByokAiAdapterLayer(
         jpegQuality: Int
     ): Triple<String, Int, String> {
         return try {
-            val safeMax = maxDimension.coerceIn(128, 768)
+            val safeMax = maxDimension.coerceIn(128, 1024)
             val uri = Uri.parse(photo.uriString)
             val bitmap = when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == "content" -> {
